@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ArrowDownUp,
   Edit3,
@@ -6,12 +6,14 @@ import {
   Plus,
   Search,
   Trash2,
-  AlertCircle,
   CheckCircle2,
 } from 'lucide-react';
 import { apiRequest } from '../api';
 import { useCurrency } from '../currency';
+import { useData, useSaving } from '../hooks';
 import { InventoryTransaction, Product, Supplier, User } from '../types';
+import { AmountField } from './AmountField';
+import { ErrorMessage } from './ErrorMessage';
 
 interface InventoryViewProps {
   user: User;
@@ -21,15 +23,12 @@ interface InventoryViewProps {
 
 export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigger, onDataChanged }) => {
   const { formatMoney } = useCurrency();
-  const [products, setProducts] = useState<Product[]>([]);
-  const [categories, setCategories] = useState<string[]>([]);
-  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
-  const [transactions, setTransactions] = useState<InventoryTransaction[]>([]);
+  const [searchText, setSearchText] = useState('');
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
   const [lowStockOnly, setLowStockOnly] = useState(false);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
 
   // Modals
@@ -43,7 +42,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
     sku: '',
     category: 'Machining',
     quantity: 10,
-    unit_price: 100,
+    unit_price: null as number | null,
     reorder_threshold: 10,
     unit: 'units',
     location: 'Main Warehouse',
@@ -58,108 +57,103 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
 
   const canManageProducts = user.role === 'administrator' || user.role === 'manager';
   const canDeleteProducts = user.role === 'administrator';
+  const { saving, runSave } = useSaving();
 
-  const loadData = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams({ search, category, low_stock_only: String(lowStockOnly) });
-      const [prodRes, supRes, txRes] = await Promise.all([
-        apiRequest<{ items: Product[]; categories: string[] }>(`/api/inventory/products?${params.toString()}`),
-        apiRequest<{ items: Supplier[] }>('/api/supply-chain/suppliers'),
-        apiRequest<{ items: InventoryTransaction[] }>('/api/inventory/transactions?limit=30'),
-      ]);
-      setProducts(prodRes.items);
-      setCategories(prodRes.categories);
-      setSuppliers(supRes.items);
-      setTransactions(txRes.items);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load inventory');
-    } finally {
-      setLoading(false);
-    }
+  const params = new URLSearchParams({ search, category, low_stock_only: String(lowStockOnly) });
+  const productList = useData<{ items: Product[]; categories: string[] }>(`/api/inventory/products?${params}`, refreshTrigger);
+  const supplierList = useData<{ items: Supplier[] }>(canManageProducts ? '/api/supply-chain/suppliers' : null, refreshTrigger);
+  const ledger = useData<{ items: InventoryTransaction[] }>('/api/inventory/transactions?limit=30', refreshTrigger);
+  const products = productList.data?.items ?? [];
+  const categories = productList.data?.categories ?? [];
+  const suppliers = supplierList.data?.items ?? [];
+  const transactions = ledger.data?.items ?? [];
+  const loadError = productList.error ?? supplierList.error ?? ledger.error;
+
+  const refresh = async () => {
+    await Promise.all([productList.reload(), ledger.reload()]);
+    onDataChanged();
   };
 
-  useEffect(() => {
-    loadData();
-  }, [category, lowStockOnly, refreshTrigger]);
-
-  const handleSaveProduct = async (e: React.FormEvent) => {
+  const handleSaveProduct = (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-    try {
-      const payload = {
-        ...formState,
-        quantity: Number(formState.quantity),
-        unit_price: Number(formState.unit_price),
-        reorder_threshold: Number(formState.reorder_threshold),
-        supplier_id: formState.supplier_id ? Number(formState.supplier_id) : null,
-      };
-      if (editingProduct) {
-        await apiRequest(`/api/inventory/products/${editingProduct.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        });
-        setBanner(`Updated product ${payload.name}.`);
-      } else {
-        await apiRequest('/api/inventory/products', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
-        setBanner(`Created product ${payload.name}.`);
+    return runSave(async () => {
+      setFormError(null);
+      try {
+        const payload = {
+          ...formState,
+          quantity: Number(formState.quantity),
+          reorder_threshold: Number(formState.reorder_threshold),
+          supplier_id: formState.supplier_id ? Number(formState.supplier_id) : null,
+        };
+        if (editingProduct) {
+          await apiRequest(`/api/inventory/products/${editingProduct.id}`, {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          });
+          setBanner(`Updated product ${payload.name}.`);
+        } else {
+          await apiRequest('/api/inventory/products', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          setBanner(`Created product ${payload.name}.`);
+        }
+        setShowAddModal(false);
+        setEditingProduct(null);
+        await refresh();
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : 'Failed to save product');
       }
-      setShowAddModal(false);
-      setEditingProduct(null);
-      await loadData();
-      onDataChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save product');
-    }
+    });
   };
 
-  const handleDeleteProduct = async (p: Product) => {
+  const handleDeleteProduct = (p: Product) => {
     if (!confirm(`Delete ${p.name} (${p.sku})?`)) return;
-    try {
-      await apiRequest(`/api/inventory/products/${p.id}`, { method: 'DELETE' });
-      setBanner(`Deleted ${p.name}.`);
-      await loadData();
-      onDataChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Delete failed');
-    }
+    return runSave(async () => {
+      setError(null);
+      try {
+        await apiRequest(`/api/inventory/products/${p.id}`, { method: 'DELETE' });
+        setBanner(`Deleted ${p.name}.`);
+        await refresh();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Delete failed');
+      }
+    });
   };
 
-  const handleStockOperation = async (e: React.FormEvent) => {
+  const handleStockOperation = (e: React.FormEvent) => {
     e.preventDefault();
     if (!stockModalProduct) return;
-    setError(null);
-    try {
-      const res = await apiRequest<{ product: Product; alert: { title: string } | null }>(
-        `/api/inventory/products/${stockModalProduct.id}/stock`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            transaction_type: stockOp.transaction_type,
-            quantity: Number(stockOp.quantity),
-            reason: stockOp.reason,
-          }),
-        }
-      );
-      setBanner(
-        res.alert
-          ? `Stock updated (${res.product.quantity} ${res.product.unit}). Alert generated: ${res.alert.title}`
-          : `Stock updated for ${res.product.name}: ${res.product.quantity} ${res.product.unit}.`
-      );
-      setStockModalProduct(null);
-      setStockOp({ transaction_type: 'stock_out', quantity: 1, reason: '' });
-      await loadData();
-      onDataChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Stock operation failed');
-    }
+    return runSave(async () => {
+      setFormError(null);
+      try {
+        const res = await apiRequest<{ product: Product; alert: { title: string } | null }>(
+          `/api/inventory/products/${stockModalProduct.id}/stock`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              transaction_type: stockOp.transaction_type,
+              quantity: Number(stockOp.quantity),
+              reason: stockOp.reason,
+            }),
+          }
+        );
+        setBanner(
+          res.alert
+            ? `Stock updated (${res.product.quantity} ${res.product.unit}). Alert generated: ${res.alert.title}`
+            : `Stock updated for ${res.product.name}: ${res.product.quantity} ${res.product.unit}.`
+        );
+        setStockModalProduct(null);
+        setStockOp({ transaction_type: 'stock_out', quantity: 1, reason: '' });
+        await refresh();
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : 'Stock operation failed');
+      }
+    });
   };
 
   const openEditModal = (p: Product) => {
+    setFormError(null);
     setEditingProduct(p);
     setFormState({
       name: p.name,
@@ -193,13 +187,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
           {canManageProducts && (
             <button
               onClick={() => {
+                setFormError(null);
                 setEditingProduct(null);
                 setFormState({
                   name: '',
                   sku: '',
                   category: 'Machining',
                   quantity: 20,
-                  unit_price: 150,
+                  unit_price: null,
                   reorder_threshold: 10,
                   unit: 'units',
                   location: 'Main Warehouse',
@@ -221,19 +216,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
           <span>{banner}</span>
         </div>
       )}
-      {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200 flex items-center gap-2">
-          <AlertCircle className="h-4 w-4 text-rose-400 shrink-0" />
-          <span>{error}</span>
-        </div>
-      )}
+      <ErrorMessage message={error ?? loadError} />
 
       {/* Filters */}
       <div className="glass-panel rounded-2xl p-4 flex flex-wrap items-center gap-3">
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            loadData();
+            setSearch(searchText);
           }}
           className="relative flex-1 min-w-[220px]"
         >
@@ -241,8 +231,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
           <input
             type="text"
             placeholder="Search by product name or SKU..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
             className="w-full rounded-xl bg-[#070B1A] border border-slate-700/80 pl-9 pr-3 py-1.5 text-sm text-white focus:border-cyan-400 focus:outline-none"
           />
         </form>
@@ -283,7 +273,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
-              {loading && products.length === 0 ? (
+              {!productList.data ? (
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center text-slate-400">Loading products...</td>
                 </tr>
@@ -317,6 +307,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             onClick={() => {
+                              setFormError(null);
                               setStockModalProduct(p);
                               setStockOp({ transaction_type: 'stock_out', quantity: 1, reason: '' });
                             }}
@@ -336,7 +327,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
                           {canDeleteProducts && (
                             <button
                               onClick={() => handleDeleteProduct(p)}
-                              className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300 cursor-pointer"
+                              disabled={saving}
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300 cursor-pointer disabled:opacity-50"
                               title="Delete product"
                             >
                               <Trash2 className="h-4 w-4" />
@@ -443,18 +435,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
                     />
                   </div>
                 )}
-                <div>
-                  <label className="text-[11px] text-slate-400">Unit Price ($)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.01"
-                    required
-                    value={formState.unit_price}
-                    onChange={(e) => setFormState({ ...formState, unit_price: Number(e.target.value) })}
-                    className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
-                  />
-                </div>
+                <AmountField
+                  label="Unit Price"
+                  usd={formState.unit_price}
+                  onChange={(unit_price) => setFormState({ ...formState, unit_price })}
+                />
                 <div>
                   <label className="text-[11px] text-slate-400">Reorder Threshold</label>
                   <input
@@ -486,17 +471,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
                   ))}
                 </select>
               </div>
+              <ErrorMessage message={formError} />
               <div className="flex justify-end gap-2 pt-3">
                 <button
                   type="button"
                   onClick={() => setShowAddModal(false)}
-                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
+                  disabled={saving}
+                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                  disabled={saving}
+                  className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
                 >
                   Save Product
                 </button>
@@ -551,17 +539,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ user, refreshTrigg
                   className="mt-1 w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
                 />
               </div>
+              <ErrorMessage message={formError} />
               <div className="flex justify-end gap-2 pt-3">
                 <button
                   type="button"
                   onClick={() => setStockModalProduct(null)}
-                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
+                  disabled={saving}
+                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                  disabled={saving}
+                  className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
                 >
                   Apply Stock Change
                 </button>

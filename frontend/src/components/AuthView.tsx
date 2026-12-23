@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { ArrowLeft, KeyRound, Lock, Mail, ShieldCheck, User as UserIcon, Building2, Loader2 } from 'lucide-react';
-import { apiRequest, setStoredToken } from '../api';
+import { publicRequest, setStoredToken } from '../api';
 import { User, UserRole } from '../types';
 
 interface AuthViewProps {
   initialMode?: 'login' | 'register';
+  initialMessage?: string | null;
   onSuccess: (user: User) => void;
   onBackToLanding: () => void;
 }
@@ -13,6 +14,7 @@ type AuthMode = 'login' | 'register' | 'forgot' | 'reset';
 
 export const AuthView: React.FC<AuthViewProps> = ({
   initialMode = 'login',
+  initialMessage = null,
   onSuccess,
   onBackToLanding,
 }) => {
@@ -20,13 +22,21 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [email, setEmail] = useState('manager@operix.io');
   const [password, setPassword] = useState('OperixManager!2026');
   const [fullName, setFullName] = useState('');
-  const [role, setRole] = useState<UserRole>('manager');
   const [department, setDepartment] = useState('Operations');
   const [resetToken, setResetToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [info, setInfo] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(initialMessage);
+
+  const switchMode = (next: AuthMode) => {
+    setMode(next);
+    setError(null);
+    setInfo(null);
+    // The sign-in form starts out filled with a demo account. Its public password must not end up on a new one.
+    setPassword('');
+    if (next === 'register') setEmail('');
+  };
 
   const fillDemo = (demoRole: UserRole) => {
     setError(null);
@@ -50,36 +60,35 @@ export const AuthView: React.FC<AuthViewProps> = ({
     setLoading(true);
     try {
       if (mode === 'login') {
-        const res = await apiRequest<{ access_token: string; user: User }>('/api/auth/login', {
+        const res = await publicRequest<{ access_token: string; user: User }>('/api/auth/login', {
           method: 'POST',
           body: JSON.stringify({ email, password }),
         });
         setStoredToken(res.access_token);
         onSuccess(res.user);
       } else if (mode === 'register') {
-        const res = await apiRequest<{ access_token: string; user: User }>('/api/auth/register', {
+        const res = await publicRequest<{ message: string }>('/api/auth/register', {
           method: 'POST',
-          body: JSON.stringify({ email, password, full_name: fullName, role, department }),
+          body: JSON.stringify({ email, password, full_name: fullName, department }),
         });
-        setStoredToken(res.access_token);
-        onSuccess(res.user);
+        switchMode('login');
+        setInfo(res.message);
       } else if (mode === 'forgot') {
-        const res = await apiRequest<{ message: string; demo_reset_token?: string }>('/api/auth/forgot-password', {
+        const res = await publicRequest<{ message: string }>('/api/auth/forgot-password', {
           method: 'POST',
           body: JSON.stringify({ email }),
         });
+        setResetToken('');
+        setNewPassword('');
+        switchMode('reset');
         setInfo(res.message);
-        if (res.demo_reset_token) {
-          setResetToken(res.demo_reset_token);
-          setMode('reset');
-        }
       } else if (mode === 'reset') {
-        const res = await apiRequest<{ message: string }>('/api/auth/reset-password', {
+        const res = await publicRequest<{ message: string }>('/api/auth/reset-password', {
           method: 'POST',
           body: JSON.stringify({ token: resetToken, new_password: newPassword }),
         });
+        switchMode('login');
         setInfo(res.message);
-        setMode('login');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication error');
@@ -129,9 +138,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
           </h1>
           <p className="mt-1.5 text-sm text-[#a3a3a3]">
             {mode === 'login' && 'Access real-time inventory, CRM, workforce, and supply chain intelligence.'}
-            {mode === 'register' && 'Provision a role-based workspace account.'}
-            {mode === 'forgot' && 'Enter your email to generate a password reset token.'}
-            {mode === 'reset' && 'Enter your reset token and choose a new password.'}
+            {mode === 'register' && 'Ask for an account. An administrator sets your role and allows access.'}
+            {mode === 'forgot' && 'Enter your email to create a password reset code.'}
+            {mode === 'reset' && 'Enter your reset code and choose a new password.'}
           </p>
 
           {mode === 'login' && (
@@ -194,31 +203,17 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     />
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-[#c4c2c3] mb-1.5">Role</label>
-                    <select
-                      value={role}
-                      onChange={(e) => setRole(e.target.value as UserRole)}
-                      className="w-full rounded-xl bg-black/60 border border-white/15 px-3 py-2 text-sm text-white focus:border-white/60 focus:outline-none"
-                    >
-                      <option value="administrator">Administrator</option>
-                      <option value="manager">Manager</option>
-                      <option value="staff">Staff</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#c4c2c3] mb-1.5">Department</label>
-                    <div className="relative">
-                      <Building2 className="absolute left-3 top-2.5 h-4 w-4 text-[#8e8e8e]" />
-                      <input
-                        type="text"
-                        required
-                        value={department}
-                        onChange={(e) => setDepartment(e.target.value)}
-                        className="w-full rounded-xl bg-black/60 border border-white/15 pl-9 pr-3 py-2 text-sm text-white focus:border-white/60 focus:outline-none"
-                      />
-                    </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#c4c2c3] mb-1.5">Department</label>
+                  <div className="relative">
+                    <Building2 className="absolute left-3.5 top-2.5 h-4 w-4 text-[#8e8e8e]" />
+                    <input
+                      type="text"
+                      required
+                      value={department}
+                      onChange={(e) => setDepartment(e.target.value)}
+                      className="w-full rounded-xl bg-black/60 border border-white/15 pl-10 pr-3 py-2 text-sm text-white focus:border-white/60 focus:outline-none"
+                    />
                   </div>
                 </div>
               </>
@@ -261,7 +256,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
             {mode === 'reset' && (
               <>
                 <div>
-                  <label className="block text-xs font-medium text-[#c4c2c3] mb-1.5">Reset Token</label>
+                  <label className="block text-xs font-medium text-[#c4c2c3] mb-1.5">Reset Code</label>
                   <div className="relative">
                     <KeyRound className="absolute left-3.5 top-2.5 h-4 w-4 text-[#8e8e8e]" />
                     <input
@@ -298,7 +293,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
               {loading && <Loader2 className="h-4 w-4 animate-spin" />}
               {mode === 'login' && 'Sign in'}
               {mode === 'register' && 'Get Started'}
-              {mode === 'forgot' && 'Generate Reset Token'}
+              {mode === 'forgot' && 'Create Reset Code'}
               {mode === 'reset' && 'Update Password'}
             </button>
           </form>
@@ -306,15 +301,15 @@ export const AuthView: React.FC<AuthViewProps> = ({
           <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-4 text-xs text-[#8e8e8e]">
             {mode === 'login' ? (
               <>
-                <button onClick={() => setMode('forgot')} className="hover:text-white cursor-pointer">
+                <button onClick={() => switchMode('forgot')} className="hover:text-white cursor-pointer">
                   Forgot password?
                 </button>
-                <button onClick={() => setMode('register')} className="text-white hover:underline cursor-pointer">
+                <button onClick={() => switchMode('register')} className="text-white hover:underline cursor-pointer">
                   Create new account
                 </button>
               </>
             ) : (
-              <button onClick={() => setMode('login')} className="text-white hover:underline cursor-pointer">
+              <button onClick={() => switchMode('login')} className="text-white hover:underline cursor-pointer">
                 Back to sign in
               </button>
             )}

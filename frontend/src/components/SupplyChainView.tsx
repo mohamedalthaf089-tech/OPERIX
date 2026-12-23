@@ -1,8 +1,12 @@
-import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Building, Plus, Truck } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, Building, Edit, Plus, Truck } from 'lucide-react';
 import { apiRequest } from '../api';
 import { useCurrency } from '../currency';
+import { localDate } from '../dates';
+import { useData, useSaving } from '../hooks';
 import { Order, Supplier, User } from '../types';
+import { AmountField } from './AmountField';
+import { ErrorMessage } from './ErrorMessage';
 
 interface SupplyChainViewProps {
   user: User;
@@ -19,76 +23,78 @@ const ORDER_STATUSES: Order['status'][] = [
   'delayed',
 ];
 
+const blankOrder = () => ({
+  supplier_id: '',
+  order_number: `PO-${new Date().getFullYear()}-${Math.floor(8900 + Math.random() * 900)}`,
+  title: '',
+  items_summary: '',
+  total_amount: null as number | null,
+  expected_delivery_date: localDate(5),
+  carrier: 'Operix Freight',
+  notes: '',
+});
+
 export const SupplyChainView: React.FC<SupplyChainViewProps> = ({ user, refreshTrigger, onDataChanged }) => {
   const { formatMoney } = useCurrency();
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [statusFilter, setStatusFilter] = useState('All');
   const [showOrderModal, setShowOrderModal] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const [newOrder, setNewOrder] = useState({
-    supplier_id: '',
-    order_number: `PO-2026-${Math.floor(8900 + Math.random() * 900)}`,
-    title: '',
-    items_summary: '',
-    total_amount: 5000,
-    expected_delivery_date: new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10),
-    carrier: 'Operix Freight',
-    notes: '',
-  });
+  const [formError, setFormError] = useState<string | null>(null);
+  const [newOrder, setNewOrder] = useState(blankOrder);
+  const [newDate, setNewDate] = useState<{ orderId: number; date: string } | null>(null);
+  const { saving, runSave } = useSaving();
 
   const canCreate = user.role === 'administrator' || user.role === 'manager';
 
-  const loadData = async () => {
-    try {
-      const [ordRes, supRes] = await Promise.all([
-        apiRequest<{ items: Order[] }>(`/api/supply-chain/orders?status_filter=${encodeURIComponent(statusFilter)}`),
-        apiRequest<{ items: Supplier[] }>('/api/supply-chain/suppliers'),
-      ]);
-      setOrders(ordRes.items);
-      setSuppliers(supRes.items);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load supply chain');
-    }
-  };
+  const orderList = useData<{ items: Order[] }>(
+    `/api/supply-chain/orders?status_filter=${encodeURIComponent(statusFilter)}`,
+    refreshTrigger
+  );
+  const supplierList = useData<{ items: Supplier[] }>('/api/supply-chain/suppliers', refreshTrigger);
+  const orders = orderList.data?.items ?? [];
+  const suppliers = supplierList.data?.items ?? [];
 
-  useEffect(() => {
-    loadData();
-  }, [statusFilter, refreshTrigger]);
+  const updateOrder = (orderId: number, change: Partial<Pick<Order, 'status' | 'expected_delivery_date'>>) =>
+    runSave(async () => {
+      setError(null);
+      try {
+        const { order } = await apiRequest<{ order: Order }>(`/api/supply-chain/orders/${orderId}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify(change),
+        });
+        setNewDate(null);
+        await orderList.reload();
+        onDataChanged();
+        if (change.status && order.status !== change.status) {
+          setError(
+            `${order.order_number} was due on ${order.expected_delivery_date}, so it stays marked as delayed. Give it a new delivery date first, then choose its status again.`
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to update order');
+      }
+    });
 
-  const handleStatusUpdate = async (orderId: number, status: Order['status']) => {
-    setError(null);
-    try {
-      await apiRequest(`/api/supply-chain/orders/${orderId}/status`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
-      });
-      await loadData();
-      onDataChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update status');
-    }
-  };
-
-  const handleCreateOrder = async (e: React.FormEvent) => {
+  const handleCreateOrder = (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-    try {
-      await apiRequest('/api/supply-chain/orders', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...newOrder,
-          supplier_id: newOrder.supplier_id ? Number(newOrder.supplier_id) : null,
-          total_amount: Number(newOrder.total_amount),
-        }),
-      });
-      setShowOrderModal(false);
-      await loadData();
-      onDataChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create purchase order');
-    }
+    return runSave(async () => {
+      setFormError(null);
+      try {
+        await apiRequest('/api/supply-chain/orders', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...newOrder,
+            supplier_id: newOrder.supplier_id ? Number(newOrder.supplier_id) : null,
+          }),
+        });
+        setShowOrderModal(false);
+        setNewOrder(blankOrder());
+        await orderList.reload();
+        onDataChanged();
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : 'Failed to create purchase order');
+      }
+    });
   };
 
   return (
@@ -111,7 +117,10 @@ export const SupplyChainView: React.FC<SupplyChainViewProps> = ({ user, refreshT
           </select>
           {canCreate && (
             <button
-              onClick={() => setShowOrderModal(true)}
+              onClick={() => {
+                setFormError(null);
+                setShowOrderModal(true);
+              }}
               className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
             >
               <Plus className="h-4 w-4" /> New Purchase Order
@@ -120,11 +129,7 @@ export const SupplyChainView: React.FC<SupplyChainViewProps> = ({ user, refreshT
         </div>
       </div>
 
-      {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
-          {error}
-        </div>
-      )}
+      <ErrorMessage message={error ?? orderList.error ?? supplierList.error} />
 
       {/* Supplier Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -171,13 +176,53 @@ export const SupplyChainView: React.FC<SupplyChainViewProps> = ({ user, refreshT
                       <Truck className="h-3 w-3" /> {o.carrier} ({o.tracking_code})
                     </div>
                   </td>
-                  <td className="px-4 py-3 text-xs text-slate-300">{o.expected_delivery_date}</td>
+                  <td className="px-4 py-3 text-xs text-slate-300">
+                    {newDate?.orderId === o.id ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          updateOrder(o.id, { expected_delivery_date: newDate.date });
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <input
+                          type="date"
+                          required
+                          autoFocus
+                          aria-label={`New delivery date for ${o.order_number}`}
+                          value={newDate.date}
+                          onChange={(e) => setNewDate({ orderId: o.id, date: e.target.value })}
+                          className="rounded-lg bg-[#070B1A] border border-slate-700 px-2 py-1 text-xs text-white"
+                        />
+                        <button type="submit" disabled={saving} className="text-cyan-300 hover:underline cursor-pointer disabled:opacity-50">
+                          Save
+                        </button>
+                        <button type="button" onClick={() => setNewDate(null)} className="text-slate-400 hover:underline cursor-pointer">
+                          Cancel
+                        </button>
+                      </form>
+                    ) : (
+                      <span className="inline-flex items-center gap-1">
+                        {o.expected_delivery_date}
+                        {o.status !== 'delivered' && (
+                          <button
+                            onClick={() => setNewDate({ orderId: o.id, date: o.expected_delivery_date })}
+                            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+                            title="Change delivery date"
+                          >
+                            <Edit className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </td>
                   <td className="px-4 py-3 text-slate-200">{formatMoney(o.total_amount, 0)}</td>
                   <td className="px-4 py-3">
                     <select
                       value={o.status}
-                      onChange={(e) => handleStatusUpdate(o.id, e.target.value as Order['status'])}
-                      className={`rounded-lg bg-[#070B1A] border px-2.5 py-1 text-xs capitalize ${
+                      disabled={saving}
+                      onChange={(e) => updateOrder(o.id, { status: e.target.value as Order['status'] })}
+                      className={`rounded-lg bg-[#070B1A] border px-2.5 py-1 text-xs capitalize disabled:opacity-50 ${
                         o.status === 'delayed'
                           ? 'border-rose-500/50 text-rose-300'
                           : o.status === 'delivered'
@@ -236,41 +281,45 @@ export const SupplyChainView: React.FC<SupplyChainViewProps> = ({ user, refreshT
                 className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
               />
               <div className="grid grid-cols-3 gap-3">
-                <input
-                  type="number"
-                  min={0}
-                  required
-                  placeholder="Amount ($)"
-                  value={newOrder.total_amount}
-                  onChange={(e) => setNewOrder({ ...newOrder, total_amount: Number(e.target.value) })}
-                  className="rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
+                <AmountField
+                  label="Amount"
+                  usd={newOrder.total_amount}
+                  onChange={(total_amount) => setNewOrder({ ...newOrder, total_amount })}
                 />
-                <input
-                  type="date"
-                  required
-                  value={newOrder.expected_delivery_date}
-                  onChange={(e) => setNewOrder({ ...newOrder, expected_delivery_date: e.target.value })}
-                  className="rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
-                />
-                <input
-                  required
-                  placeholder="Carrier"
-                  value={newOrder.carrier}
-                  onChange={(e) => setNewOrder({ ...newOrder, carrier: e.target.value })}
-                  className="rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
-                />
+                <label className="block text-[11px] text-slate-400">
+                  Expected Delivery
+                  <input
+                    type="date"
+                    required
+                    value={newOrder.expected_delivery_date}
+                    onChange={(e) => setNewOrder({ ...newOrder, expected_delivery_date: e.target.value })}
+                    className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
+                  />
+                </label>
+                <label className="block text-[11px] text-slate-400">
+                  Carrier
+                  <input
+                    required
+                    value={newOrder.carrier}
+                    onChange={(e) => setNewOrder({ ...newOrder, carrier: e.target.value })}
+                    className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
+                  />
+                </label>
               </div>
+              <ErrorMessage message={formError} />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowOrderModal(false)}
-                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
+                  disabled={saving}
+                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                  disabled={saving}
+                  className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
                 >
                   Create Order
                 </button>

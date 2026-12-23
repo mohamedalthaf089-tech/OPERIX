@@ -1,42 +1,87 @@
 import asyncio
 import csv
 import io
+import logging
 import secrets
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Literal, Optional
 
 from pathlib import Path
-from fastapi import Depends, FastAPI, HTTPException, Query, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from auth import (
     create_access_token,
     get_current_user,
     hash_password,
     require_roles,
+    security,
     verify_password,
 )
-from database import db_session
+from database import db_session, fold
+from limits import AttemptLimiter, visitor_address
 from routes_modules import router as modules_router
 from schemas import (
+    ContactInquiry,
     ForgotPasswordRequest,
     LoginRequest,
     ProfileUpdateRequest,
+    RecordId,
     RegisterRequest,
     ResetPasswordRequest,
+    UserAccessUpdate,
+    explain_error,
 )
 from seed import seed_database
-from services import broadcaster, generate_ai_insights, log_activity, utc_now_iso
+from services import (
+    broadcaster,
+    count_workforce,
+    generate_ai_insights,
+    log_activity,
+    raise_overdue_alerts,
+    utc_now_iso,
+)
+
+logger = logging.getLogger("uvicorn.error")
+
+OVERDUE_CHECK_SECONDS = 300
+
+# Wrong passwords are counted three ways. The first is what someone mistyping their own password runs into.
+# It goes by email and address together, so a stranger's guesses don't lock out the owner. The other two stop
+# guessing that is spread over many addresses or many accounts.
+wrong_by_person = AttemptLimiter(5, minutes=15, what="wrong passwords")
+wrong_by_email = AttemptLimiter(50, minutes=15, what="wrong passwords")
+wrong_by_address = AttemptLimiter(50, minutes=15, what="wrong passwords")
+public_forms = AttemptLimiter(10, minutes=10, what="requests")
+
+# Checked when there is no account for an email, so the answer takes as long as for a wrong password.
+NO_ACCOUNT_HASH = hash_password(secrets.token_urlsafe())
+
+
+async def watch_overdue_records():
+    """Orders and follow-ups become overdue just by time passing, so keep checking while the server runs."""
+    while True:
+        try:
+            with db_session() as conn:
+                alerts = raise_overdue_alerts(conn)
+            for alert in alerts:
+                await broadcaster.publish("notification_created", alert)
+        except Exception:
+            # One failed check (such as a locked database) must not end the checks for good.
+            logger.exception("Overdue check failed; trying again in %s seconds.", OVERDUE_CHECK_SECONDS)
+        await asyncio.sleep(OVERDUE_CHECK_SECONDS)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     seed_database(force=False)
+    watcher = asyncio.create_task(watch_overdue_records())
     yield
+    watcher.cancel()
 
 
 app = FastAPI(
@@ -44,24 +89,23 @@ app = FastAPI(
     version="1.0.0",
     description="Optimize. Connect. Operate.",
     lifespan=lifespan,
+    max_body_size=64 * 1024,  # the longest form has a few thousand characters
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
+# There is no CORS setup on purpose: the app's own pages don't need it, and it would let other websites in.
 app.include_router(modules_router)
 
 
-class ContactInquiry(BaseModel):
-    name: str
-    email: str
-    company: str
-    message: str
+@app.exception_handler(RequestValidationError)
+async def explain_invalid_input(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    # The standard reply repeats the input, which crashes on infinity, and doesn't say which field is wrong.
+    errors = [{"loc": e["loc"], "type": e["type"], "msg": explain_error(e)} for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": errors})
+
+
+def limit_public_form(request: Request) -> None:
+    """For the forms that anyone can send without signing in."""
+    public_forms.count(f"{request.url.path} {visitor_address(request)}")
 
 
 @app.get("/api/health")
@@ -69,7 +113,7 @@ def health():
     return {"status": "ok", "service": "OPERIX API", "timestamp": utc_now_iso()}
 
 
-@app.post("/api/public/contact")
+@app.post("/api/public/contact", dependencies=[Depends(limit_public_form)])
 def submit_contact(body: ContactInquiry):
     with db_session() as conn:
         biz = conn.execute("SELECT id FROM businesses LIMIT 1").fetchone()
@@ -78,11 +122,11 @@ def submit_contact(body: ContactInquiry):
                 conn,
                 biz["id"],
                 None,
-                body.name.strip(),
+                "Contact form",
                 "PUBLIC_CONTACT_INQUIRY",
                 "contact",
                 None,
-                f"Inbound contact from {body.company} ({body.email}): {body.message[:140]}",
+                f"{body.name} from {body.company} ({body.email}): {body.message[:140]}",
             )
     return {
         "received": True,
@@ -95,7 +139,16 @@ def submit_contact(body: ContactInquiry):
 # AUTHENTICATION & RBAC
 # ---------------------------------------------------------------------------
 @app.post("/api/auth/login")
-def login(body: LoginRequest):
+def login(body: LoginRequest, request: Request):
+    email = body.email.lower()
+    address = visitor_address(request)
+    person = f"{address} {email}"
+    # Count the try before checking it, and take it back if the password is right. That way guesses that are
+    # all sent at the same moment are counted too.
+    wrong_by_person.count(person)
+    wrong_by_email.count(email)
+    wrong_by_address.count(address)
+
     with db_session() as conn:
         row = conn.execute(
             """
@@ -104,14 +157,22 @@ def login(body: LoginRequest):
             JOIN businesses b ON b.id = u.business_id
             WHERE LOWER(u.email) = ?
             """,
-            (body.email.strip().lower(),),
+            (email,),
         ).fetchone()
-    if not row or not verify_password(body.password, row["password_hash"]):
+    password_is_right = verify_password(body.password, row["password_hash"] if row else NO_ACCOUNT_HASH)
+    if not row or not password_is_right:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
-    if not row["is_active"]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled.")
+    wrong_by_person.clear(person)
+    wrong_by_email.take_back(email)
+    wrong_by_address.take_back(address)
 
-    token = create_access_token(row["id"], row["email"], row["role"], row["business_id"])
+    if not row["is_active"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account doesn't have access yet, or its access was removed. Ask an administrator to allow it in Settings.",
+        )
+
+    token = create_access_token(row["id"], row["email"], row["role"], row["business_id"], row["password_hash"])
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -128,15 +189,19 @@ def login(body: LoginRequest):
     }
 
 
-@app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
+@app.post("/api/auth/register", status_code=status.HTTP_201_CREATED, dependencies=[Depends(limit_public_form)])
 def register(body: RegisterRequest):
-    email_norm = body.email.strip().lower()
+    """
+    Anyone who can open the page can sign up, so this only asks for an account: it is always staff,
+    and has no access until an administrator allows it.
+    """
+    email_norm = body.email.lower()
     now = utc_now_iso()
     with db_session() as conn:
         existing = conn.execute("SELECT id FROM users WHERE LOWER(email) = ?", (email_norm,)).fetchone()
         if existing:
             raise HTTPException(status_code=400, detail="An account with this email already exists.")
-        biz = conn.execute("SELECT id, name, industry FROM businesses LIMIT 1").fetchone()
+        biz = conn.execute("SELECT id FROM businesses LIMIT 1").fetchone()
         if not biz:
             raise HTTPException(status_code=500, detail="Workspace not initialized.")
 
@@ -144,72 +209,67 @@ def register(body: RegisterRequest):
             """
             INSERT INTO users (
                 business_id, email, full_name, password_hash, role, department, is_active, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+            ) VALUES (?, ?, ?, ?, 'staff', ?, 0, ?)
             """,
-            (biz["id"], email_norm, body.full_name.strip(), hash_password(body.password), body.role, body.department.strip(), now),
+            (biz["id"], email_norm, body.full_name, hash_password(body.password), body.department, now),
         )
         uid = cur.lastrowid
         log_activity(
             conn,
             biz["id"],
             uid,
-            body.full_name.strip(),
+            "Sign-up form",
             "USER_REGISTERED",
             "user",
             uid,
-            f"Registered new {body.role} account ({email_norm}).",
+            f"{body.full_name} ({email_norm}) asked for an account. An administrator needs to allow it.",
         )
-    token = create_access_token(uid, email_norm, body.role, biz["id"])
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "user": {
-            "id": uid,
-            "email": email_norm,
-            "full_name": body.full_name.strip(),
-            "role": body.role,
-            "department": body.department.strip(),
-            "business_id": biz["id"],
-            "business_name": biz["name"],
-            "business_industry": biz["industry"],
-        },
-    }
+    return {"message": "Account created. An administrator needs to allow it before you can sign in."}
 
 
-@app.post("/api/auth/forgot-password")
+@app.post("/api/auth/forgot-password", dependencies=[Depends(limit_public_form)])
 def forgot_password(body: ForgotPasswordRequest):
-    email_norm = body.email.strip().lower()
+    email_norm = body.email.lower()
     reset_token = secrets.token_urlsafe(24)
     expires = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
     with db_session() as conn:
-        user = conn.execute("SELECT id, full_name FROM users WHERE LOWER(email) = ?", (email_norm,)).fetchone()
+        user = conn.execute("SELECT id, email FROM users WHERE LOWER(email) = ?", (email_norm,)).fetchone()
         if user:
             conn.execute(
                 "UPDATE users SET reset_token = ?, reset_token_expires_at = ? WHERE id = ?",
                 (reset_token, expires, user["id"]),
             )
-            return {
-                "sent": True,
-                "message": "Password reset token generated. (In local mode without SMTP, use the token below to reset.)",
-                "demo_reset_token": reset_token,
-            }
-    return {"sent": True, "message": "If an account exists for that email, a reset token has been generated."}
+    if user:
+        # Anyone can ask to reset anyone's password, so the code must never be in the reply. There is
+        # no email server to send it with, so only whoever runs the backend gets to see it.
+        logger.warning("Password reset code for %r (works for 30 minutes): %s", user["email"], reset_token)
+    # The same reply either way, so it doesn't reveal which emails have accounts.
+    return {
+        "sent": True,
+        "message": (
+            "If that email has an account, its reset code is now in the terminal window where the backend runs. "
+            "Ask whoever runs OPERIX for it. It works for 30 minutes."
+        ),
+    }
 
 
 @app.post("/api/auth/reset-password")
-def reset_password(body: ResetPasswordRequest):
+def reset_password(body: ResetPasswordRequest, request: Request):
     now_iso = datetime.now(timezone.utc).isoformat()
     with db_session() as conn:
         user = conn.execute(
-            "SELECT id, reset_token_expires_at FROM users WHERE reset_token = ?",
-            (body.token.strip(),),
+            "SELECT id, email, reset_token_expires_at FROM users WHERE reset_token = ?",
+            (body.token,),
         ).fetchone()
         if not user or not user["reset_token_expires_at"] or user["reset_token_expires_at"] < now_iso:
-            raise HTTPException(status_code=400, detail="Invalid or expired password reset token.")
+            raise HTTPException(status_code=400, detail="That reset code is wrong or has expired.")
         conn.execute(
             "UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expires_at = NULL WHERE id = ?",
             (hash_password(body.new_password), user["id"]),
         )
+    email = user["email"].lower()
+    wrong_by_person.clear(f"{visitor_address(request)} {email}")
+    wrong_by_email.clear(email)
     return {"reset": True, "message": "Password updated successfully. You can now sign in."}
 
 
@@ -220,11 +280,30 @@ def get_me(user: dict = Depends(get_current_user)):
 
 @app.patch("/api/auth/profile")
 def update_profile(body: ProfileUpdateRequest, user: dict = Depends(get_current_user)):
-    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items() if v != user[k]}
     if updates:
         with db_session() as conn:
+            if "full_name" in updates:
+                # The activity list shows names, so taking a colleague's would make them look responsible.
+                others = conn.execute(
+                    "SELECT full_name FROM users WHERE business_id = ? AND id != ?",
+                    (user["business_id"], user["id"]),
+                ).fetchall()
+                if fold(updates["full_name"]) in [fold(o["full_name"]) for o in others]:
+                    raise HTTPException(status_code=400, detail="Someone else already uses that name.")
             set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
             conn.execute(f"UPDATE users SET {set_clause} WHERE id = ?", [*updates.values(), user["id"]])
+            changes = " and ".join(f"{k.replace('_', ' ')} from '{user[k]}' to '{v}'" for k, v in updates.items())
+            log_activity(
+                conn,
+                user["business_id"],
+                user["id"],
+                user["full_name"],
+                "PROFILE_UPDATED",
+                "user",
+                user["id"],
+                f"Changed their {changes}.",
+            )
     return get_me(get_current_user_by_id(user["id"]))
 
 
@@ -253,11 +332,49 @@ def list_users(user: dict = Depends(require_roles(["administrator"]))):
     return {"items": [dict(r) for r in rows]}
 
 
+@app.patch("/api/users/{user_id}")
+async def update_user_access(
+    user_id: RecordId,
+    body: UserAccessUpdate,
+    user: dict = Depends(require_roles(["administrator"])),
+):
+    if user_id == user["id"]:
+        # Also means there is always an administrator left.
+        raise HTTPException(status_code=400, detail="You can't change your own access. Ask another administrator.")
+    updates = body.model_dump(exclude_none=True)
+    with db_session() as conn:
+        if updates:
+            set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+            conn.execute(
+                f"UPDATE users SET {set_clause} WHERE id = ? AND business_id = ?",
+                [*updates.values(), user_id, user["business_id"]],
+            )
+        row = conn.execute(
+            "SELECT id, email, full_name, role, department, is_active, created_at FROM users WHERE id = ? AND business_id = ?",
+            (user_id, user["business_id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found.")
+        if updates:
+            log_activity(
+                conn,
+                user["business_id"],
+                user["id"],
+                user["full_name"],
+                "USER_ACCESS_UPDATED",
+                "user",
+                user_id,
+                f"Updated {row['full_name']}: {row['role']}, access {'allowed' if row['is_active'] else 'removed'}.",
+            )
+    await broadcaster.publish("user_access_updated", {"user_id": user_id})
+    return {"user": dict(row)}
+
+
 # ---------------------------------------------------------------------------
 # REAL-TIME SSE STREAM
 # ---------------------------------------------------------------------------
-@app.get("/api/events/stream")
-async def event_stream():
+@app.get("/api/events/stream", dependencies=[Depends(get_current_user)])
+async def event_stream(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)):
     q = broadcaster.subscribe()
 
     async def generator():
@@ -266,9 +383,17 @@ async def event_stream():
             while True:
                 try:
                     msg = await asyncio.wait_for(q.get(), timeout=20.0)
-                    yield f"data: {msg}\n\n"
+                    if msg is None:
+                        return
+                    line = f"data: {msg}\n\n"
                 except asyncio.TimeoutError:
-                    yield f": keepalive {utc_now_iso()}\n\n"
+                    line = f": keepalive {utc_now_iso()}\n\n"
+                try:
+                    # A stream can stay open for hours, so check that the session is still good.
+                    get_current_user(credentials)
+                except HTTPException:
+                    return
+                yield line
         finally:
             broadcaster.unsubscribe(q)
 
@@ -287,7 +412,7 @@ def dashboard_summary(
 ):
     bid = user["business_id"]
     today_str = date.today().isoformat()
-    since_iso = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    first_day = (date.today() - timedelta(days=days - 1)).isoformat()
 
     with db_session() as conn:
         prod_where = "business_id = ?"
@@ -296,9 +421,8 @@ def dashboard_summary(
             prod_where += " AND category = ?"
             prod_params.append(category)
         if search:
-            prod_where += " AND (LOWER(name) LIKE ? OR LOWER(sku) LIKE ?)"
-            like = f"%{search.lower()}%"
-            prod_params.extend([like, like])
+            prod_where += " AND contains(?, name, sku)"
+            prod_params.append(search)
 
         prod_stats = conn.execute(
             f"SELECT COUNT(*) AS total_products, COALESCE(SUM(quantity * unit_price), 0) AS inventory_value FROM products WHERE {prod_where}",
@@ -320,10 +444,7 @@ def dashboard_summary(
             (bid, today_str),
         ).fetchall()
 
-        total_employees = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM employees WHERE business_id = ? AND status = 'active'",
-            (bid,),
-        ).fetchone()["cnt"]
+        total_employees = count_workforce(conn, bid, today_str)
 
         present_today = conn.execute(
             "SELECT COUNT(*) AS cnt FROM attendance WHERE business_id = ? AND attendance_date = ? AND status IN ('present', 'late', 'half_day')",
@@ -345,31 +466,35 @@ def dashboard_summary(
             (bid,),
         ).fetchone()["cnt"]
 
-        # Charts
+        # Charts. Times are stored in UTC, so a move at 02:00 in India would otherwise land on the day before.
         inv_movement = conn.execute(
             """
-            SELECT SUBSTR(created_at, 1, 10) AS day,
+            SELECT DATE(created_at, 'localtime') AS day,
                    SUM(CASE WHEN quantity_delta > 0 THEN quantity_delta ELSE 0 END) AS stock_in,
                    SUM(CASE WHEN quantity_delta < 0 THEN ABS(quantity_delta) ELSE 0 END) AS stock_out
             FROM inventory_transactions
-            WHERE business_id = ? AND created_at >= ?
-            GROUP BY SUBSTR(created_at, 1, 10)
+            WHERE business_id = ? AND DATE(created_at, 'localtime') >= ?
+            GROUP BY day
             ORDER BY day ASC
             """,
-            (bid, since_iso),
+            (bid, first_day),
         ).fetchall()
 
         attendance_chart = conn.execute(
             """
-            SELECT attendance_date AS day,
-                   SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) AS present,
-                   SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) AS late,
-                   SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent
-            FROM attendance
-            WHERE business_id = ?
-            GROUP BY attendance_date
-            ORDER BY attendance_date ASC
-            LIMIT 14
+            SELECT * FROM (
+                SELECT attendance_date AS day,
+                       SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) AS present,
+                       SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) AS late,
+                       SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END) AS half_day,
+                       SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent
+                FROM attendance
+                WHERE business_id = ?
+                GROUP BY attendance_date
+                ORDER BY attendance_date DESC
+                LIMIT 14
+            )
+            ORDER BY day ASC
             """,
             (bid,),
         ).fetchall()
@@ -407,7 +532,7 @@ def dashboard_summary(
             ).fetchall()
         ]
 
-    return {
+    summary: dict[str, Any] = {
         "last_updated": utc_now_iso(),
         "data_mode": "Live SQLite Database (with clearly tagged initial demonstration baseline)",
         "kpis": {
@@ -431,13 +556,20 @@ def dashboard_summary(
         "recent_activity": [dict(r) for r in recent_activity],
         "categories": categories,
     }
+    if user["role"] == "staff":
+        # These belong to screens that staff don't have.
+        for name in ("inventory_value", "total_employees", "pending_orders", "delayed_shipments"):
+            del summary["kpis"][name]
+        for name in ("customer_pipeline", "order_status"):
+            del summary["charts"][name]
+    return summary
 
 
 # ---------------------------------------------------------------------------
 # AI-POWERED BUSINESS INTELLIGENCE & ANALYTICS
 # ---------------------------------------------------------------------------
 @app.get("/api/ai/insights")
-def get_ai_insights(user: dict = Depends(get_current_user)):
+def get_ai_insights(user: dict = Depends(require_roles(["administrator", "manager"]))):
     with db_session() as conn:
         return generate_ai_insights(conn, user["business_id"])
 
@@ -447,11 +579,19 @@ def get_analytics(
     category: str = Query(default="All"),
     department: str = Query(default="All"),
     days: int = Query(default=30, ge=1, le=365),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles(["administrator", "manager"])),
 ):
     bid = user["business_id"]
-    since_iso = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    first_day = (date.today() - timedelta(days=days - 1)).isoformat()
     with db_session() as conn:
+        # Everything there is to pick from, also while a filter is on
+        categories = conn.execute(
+            "SELECT DISTINCT category FROM products WHERE business_id = ? ORDER BY category", (bid,)
+        ).fetchall()
+        departments = conn.execute(
+            "SELECT DISTINCT department FROM employees WHERE business_id = ? ORDER BY department", (bid,)
+        ).fetchall()
+
         inv_by_cat = conn.execute(
             """
             SELECT category, COUNT(*) AS sku_count, SUM(quantity) AS total_units,
@@ -471,11 +611,11 @@ def get_analytics(
                    SUM(CASE WHEN a.status IN ('present', 'late', 'half_day') THEN 1 ELSE 0 END) AS present_records,
                    SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END) AS absent_records
             FROM employees e
-            LEFT JOIN attendance a ON a.employee_id = e.id
+            LEFT JOIN attendance a ON a.employee_id = e.id AND a.attendance_date >= ?
             WHERE e.business_id = ? AND (? = 'All' OR e.department = ?)
             GROUP BY e.department
             """,
-            (bid, department, department),
+            (first_day, bid, department, department),
         ).fetchall()
 
         crm_pipeline = conn.execute(
@@ -492,14 +632,16 @@ def get_analytics(
             """
             SELECT status, COUNT(*) AS order_count, ROUND(SUM(total_amount), 2) AS total_spend
             FROM orders
-            WHERE business_id = ? AND created_at >= ?
+            WHERE business_id = ? AND DATE(created_at, 'localtime') >= ?
             GROUP BY status
             """,
-            (bid, since_iso),
+            (bid, first_day),
         ).fetchall()
 
     return {
         "generated_at": utc_now_iso(),
+        "categories": [r["category"] for r in categories],
+        "departments": [r["department"] for r in departments],
         "inventory_by_category": [dict(r) for r in inv_by_cat],
         "attendance_by_department": [dict(r) for r in emp_by_dept],
         "crm_pipeline": [dict(r) for r in crm_pipeline],
@@ -507,55 +649,63 @@ def get_analytics(
     }
 
 
+# Amounts are stored in dollars, while the screens show them in the currency each person picked.
+CSV_REPORTS = {
+    "inventory": (
+        ["SKU", "Product Name", "Category", "Quantity", "Reorder Threshold", "Unit Price (USD)", "Location", "Updated At"],
+        """
+        SELECT sku, name, category, quantity, reorder_threshold, ROUND(unit_price, 2), location, updated_at
+        FROM products WHERE business_id = ?
+        """,
+    ),
+    "customers": (
+        ["Company", "Contact", "Email", "Phone", "Status", "Enquiry Topic", "Follow-Up Date", "Estimated Value (USD)"],
+        """
+        SELECT company_name, contact_name, email, phone, status, enquiry_topic, follow_up_date, ROUND(estimated_value, 2)
+        FROM customers WHERE business_id = ?
+        """,
+    ),
+    "orders": (
+        ["Order Number", "Title", "Status", "Total Amount (USD)", "Order Date", "Expected Delivery", "Carrier", "Tracking Code"],
+        """
+        SELECT order_number, title, status, ROUND(total_amount, 2), order_date, expected_delivery_date, carrier, tracking_code
+        FROM orders WHERE business_id = ?
+        """,
+    ),
+    "attendance": (
+        ["Employee ID", "Name", "Department", "Designation", "Date", "Status", "Check-In", "Check-Out"],
+        """
+        SELECT e.employee_code, e.full_name, e.department, e.designation, a.attendance_date, a.status, a.check_in, a.check_out
+        FROM employees e LEFT JOIN attendance a ON a.employee_id = e.id
+        WHERE e.business_id = ? ORDER BY a.attendance_date DESC
+        """,
+    ),
+}
+
+
+def csv_cell(value: Any) -> Any:
+    """Excel runs text that starts like a formula. A quote in front makes it plain text; numbers stay as they are."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r", "\n", "＝", "＋", "－", "＠")):
+        return f"'{value}"
+    return value
+
+
 @app.get("/api/reports/export/csv")
 def export_report_csv(
-    report_type: str = Query(default="inventory"),
-    user: dict = Depends(get_current_user),
+    report_type: Literal["inventory", "customers", "orders", "attendance"] = Query(default="inventory"),
+    user: dict = Depends(require_roles(["administrator", "manager"])),
 ):
-    bid = user["business_id"]
+    columns, query = CSV_REPORTS[report_type]
+    with db_session() as conn:
+        rows = conn.execute(query, (user["business_id"],)).fetchall()
     buf = io.StringIO()
     writer = csv.writer(buf)
-
-    with db_session() as conn:
-        if report_type == "inventory":
-            rows = conn.execute(
-                "SELECT sku, name, category, quantity, reorder_threshold, unit_price, location, updated_at FROM products WHERE business_id = ?",
-                (bid,),
-            ).fetchall()
-            writer.writerow(["SKU", "Product Name", "Category", "Quantity", "Reorder Threshold", "Unit Price", "Location", "Updated At"])
-            for r in rows:
-                writer.writerow([r["sku"], r["name"], r["category"], r["quantity"], r["reorder_threshold"], r["unit_price"], r["location"], r["updated_at"]])
-        elif report_type == "customers":
-            rows = conn.execute(
-                "SELECT company_name, contact_name, email, phone, status, enquiry_topic, follow_up_date, estimated_value FROM customers WHERE business_id = ?",
-                (bid,),
-            ).fetchall()
-            writer.writerow(["Company", "Contact", "Email", "Phone", "Status", "Enquiry Topic", "Follow-Up Date", "Estimated Value"])
-            for r in rows:
-                writer.writerow([r["company_name"], r["contact_name"], r["email"], r["phone"], r["status"], r["enquiry_topic"], r["follow_up_date"], r["estimated_value"]])
-        elif report_type == "orders":
-            rows = conn.execute(
-                "SELECT order_number, title, status, total_amount, order_date, expected_delivery_date, carrier, tracking_code FROM orders WHERE business_id = ?",
-                (bid,),
-            ).fetchall()
-            writer.writerow(["Order Number", "Title", "Status", "Total Amount", "Order Date", "Expected Delivery", "Carrier", "Tracking Code"])
-            for r in rows:
-                writer.writerow([r["order_number"], r["title"], r["status"], r["total_amount"], r["order_date"], r["expected_delivery_date"], r["carrier"], r["tracking_code"]])
-        else:
-            rows = conn.execute(
-                "SELECT e.employee_code, e.full_name, e.department, e.designation, a.attendance_date, a.status, a.check_in, a.check_out FROM employees e LEFT JOIN attendance a ON a.employee_id = e.id WHERE e.business_id = ? ORDER BY a.attendance_date DESC",
-                (bid,),
-            ).fetchall()
-            writer.writerow(["Employee ID", "Name", "Department", "Designation", "Date", "Status", "Check-In", "Check-Out"])
-            for r in rows:
-                writer.writerow([r["employee_code"], r["full_name"], r["department"], r["designation"], r["attendance_date"], r["status"], r["check_in"], r["check_out"]])
-
-    buf.seek(0)
-    filename = f"operix-{report_type}-report.csv"
+    writer.writerow(columns)
+    writer.writerows([csv_cell(value) for value in row] for row in rows)
     return StreamingResponse(
         iter([buf.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="operix-{report_type}-report.csv"'},
     )
 
 

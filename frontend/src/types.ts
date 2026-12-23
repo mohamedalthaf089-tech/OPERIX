@@ -139,21 +139,22 @@ export interface ActivityLog {
 export interface DashboardSummary {
   last_updated: string;
   data_mode: string;
+  // The optional ones are left out for staff.
   kpis: {
     total_products: number;
-    inventory_value: number;
+    inventory_value?: number;
     active_customers: number;
-    total_employees: number;
+    total_employees?: number;
     present_today: number;
-    pending_orders: number;
-    delayed_shipments: number;
+    pending_orders?: number;
+    delayed_shipments?: number;
     active_alerts: number;
   };
   charts: {
     inventory_movement: Array<{ day: string; stock_in: number; stock_out: number }>;
-    employee_attendance: Array<{ day: string; present: number; late: number; absent: number }>;
-    customer_pipeline: Array<{ status: string; count: number; value: number }>;
-    order_status: Array<{ status: string; count: number }>;
+    employee_attendance: Array<{ day: string; present: number; late: number; half_day: number; absent: number }>;
+    customer_pipeline?: Array<{ status: string; count: number; value: number }>;
+    order_status?: Array<{ status: string; count: number }>;
   };
   low_stock_alerts: Array<{
     id: number;

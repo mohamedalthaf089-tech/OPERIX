@@ -33,13 +33,19 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(dk.hex(), hex_dk)
 
 
-def create_access_token(user_id: int, email: str, role: str, business_id: int) -> str:
+def password_stamp(password_hash: str) -> str:
+    """A value that changes with the password. Sessions carry it, so a new password ends the old ones."""
+    return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+
+
+def create_access_token(user_id: int, email: str, role: str, business_id: int, password_hash: str) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
         "email": email,
         "role": role,
         "business_id": business_id,
+        "pwd": password_stamp(password_hash),
         "iat": now,
         "exp": now + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS),
     }
@@ -57,13 +63,13 @@ def decode_token(token: str) -> dict:
 
 def get_current_user(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> dict:
     if not credentials or not credentials.credentials:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Please sign in.")
     payload = decode_token(credentials.credentials)
     user_id = int(payload["sub"])
     with db_session() as conn:
         row = conn.execute(
             """
-            SELECT u.id, u.business_id, u.email, u.full_name, u.role, u.department, u.is_active,
+            SELECT u.id, u.business_id, u.email, u.full_name, u.role, u.department, u.is_active, u.password_hash,
                    b.name AS business_name, b.industry AS business_industry
             FROM users u
             JOIN businesses b ON b.id = u.business_id
@@ -72,8 +78,11 @@ def get_current_user(credentials: Optional[HTTPAuthorizationCredentials] = Depen
             (user_id,),
         ).fetchone()
     if not row or not row["is_active"]:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account is inactive or not found.")
-    return dict(row)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="This account no longer has access. Ask an administrator to allow it in Settings.")
+    user = dict(row)
+    if payload.get("pwd") != password_stamp(user.pop("password_hash")):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired. Please log in again.")
+    return user
 
 
 def require_roles(allowed_roles: Iterable[str]):

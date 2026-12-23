@@ -6,15 +6,18 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from auth import get_current_user, require_roles
 from database import db_session
 from schemas import (
+    MAX_NUMBER,
     AttendanceActionRequest,
     CustomerCreate,
     CustomerUpdate,
+    Day,
     EmployeeCreate,
     InteractionCreate,
     OrderCreate,
     OrderStatusUpdate,
     ProductCreate,
     ProductUpdate,
+    RecordId,
     StockOperationRequest,
     SupplierCreate,
 )
@@ -28,6 +31,20 @@ from services import (
 )
 
 router = APIRouter(prefix="/api")
+
+
+def check_supplier(conn, business_id: int, supplier_id: Optional[int]) -> None:
+    if supplier_id is not None and not conn.execute(
+        "SELECT 1 FROM suppliers WHERE id = ? AND business_id = ?", (supplier_id, business_id)
+    ).fetchone():
+        raise HTTPException(status_code=400, detail="Supplier not found.")
+
+
+def check_sku_is_free(conn, business_id: int, sku: str, product_id: Optional[int] = None) -> None:
+    if conn.execute(
+        "SELECT 1 FROM products WHERE business_id = ? AND sku = ? AND id IS NOT ?", (business_id, sku, product_id)
+    ).fetchone():
+        raise HTTPException(status_code=400, detail=f"SKU '{sku}' already exists.")
 
 
 # ---------------------------------------------------------------------------
@@ -48,9 +65,8 @@ def list_products(
     """
     params: list = [user["business_id"]]
     if search:
-        query += " AND (LOWER(p.name) LIKE ? OR LOWER(p.sku) LIKE ? OR LOWER(p.category) LIKE ?)"
-        like = f"%{search.lower()}%"
-        params.extend([like, like, like])
+        query += " AND contains(?, p.name, p.sku, p.category)"
+        params.append(search)
     if category and category != "All":
         query += " AND p.category = ?"
         params.append(category)
@@ -76,14 +92,10 @@ async def create_product(
     user: dict = Depends(require_roles(["administrator", "manager"])),
 ):
     now = utc_now_iso()
+    sku = body.sku.upper()
     with db_session() as conn:
-        dup = conn.execute(
-            "SELECT id FROM products WHERE business_id = ? AND sku = ?",
-            (user["business_id"], body.sku.strip()),
-        ).fetchone()
-        if dup:
-            raise HTTPException(status_code=400, detail=f"SKU '{body.sku}' already exists.")
-
+        check_sku_is_free(conn, user["business_id"], sku)
+        check_supplier(conn, user["business_id"], body.supplier_id)
         cur = conn.execute(
             """
             INSERT INTO products (
@@ -94,14 +106,14 @@ async def create_product(
             (
                 user["business_id"],
                 body.supplier_id,
-                body.name.strip(),
-                body.sku.strip().upper(),
-                body.category.strip(),
+                body.name,
+                sku,
+                body.category,
                 body.quantity,
                 body.unit_price,
                 body.reorder_threshold,
-                body.unit.strip(),
-                body.location.strip(),
+                body.unit,
+                body.location,
                 now,
                 now,
             ),
@@ -131,12 +143,14 @@ async def create_product(
         )
 
     await broadcaster.publish("inventory_updated", {"product_id": product_id, "alert_created": bool(new_alert)})
+    if new_alert:
+        await broadcaster.publish("notification_created", new_alert)
     return {"product": dict(product_row), "alert": new_alert}
 
 
 @router.put("/inventory/products/{product_id}")
 async def update_product(
-    product_id: int,
+    product_id: RecordId,
     body: ProductUpdate,
     user: dict = Depends(require_roles(["administrator", "manager"])),
 ):
@@ -148,9 +162,18 @@ async def update_product(
         if not existing:
             raise HTTPException(status_code=404, detail="Product not found.")
 
-        updates = {k: v for k, v in body.model_dump().items() if v is not None}
+        # supplier_id is the one field that may be set to null: that is how the form says "No Supplier".
+        updates = {
+            k: v
+            for k, v in body.model_dump(exclude_unset=True).items()
+            if v is not None or k == "supplier_id"
+        }
         if not updates:
             return {"product": dict(existing)}
+        if "sku" in updates:
+            updates["sku"] = updates["sku"].upper()
+            check_sku_is_free(conn, user["business_id"], updates["sku"], product_id)
+        check_supplier(conn, user["business_id"], updates.get("supplier_id"))
 
         updates["updated_at"] = utc_now_iso()
         set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
@@ -169,12 +192,14 @@ async def update_product(
         )
 
     await broadcaster.publish("inventory_updated", {"product_id": product_id, "alert_created": bool(new_alert)})
+    if new_alert:
+        await broadcaster.publish("notification_created", new_alert)
     return {"product": dict(updated), "alert": new_alert}
 
 
 @router.delete("/inventory/products/{product_id}")
 async def delete_product(
-    product_id: int,
+    product_id: RecordId,
     user: dict = Depends(require_roles(["administrator"])),
 ):
     with db_session() as conn:
@@ -206,7 +231,7 @@ async def delete_product(
 
 @router.post("/inventory/products/{product_id}/stock")
 async def record_stock_operation(
-    product_id: int,
+    product_id: RecordId,
     body: StockOperationRequest,
     user: dict = Depends(get_current_user),
 ):
@@ -239,10 +264,12 @@ async def record_stock_operation(
             delta = -body.quantity
             new_qty = prev_qty + delta
         else:  # adjustment sets new absolute quantity
-            if body.quantity < 0:
-                raise HTTPException(status_code=400, detail="Adjusted quantity cannot be negative.")
             new_qty = body.quantity
             delta = new_qty - prev_qty
+        if new_qty > MAX_NUMBER:
+            raise HTTPException(
+                status_code=400, detail=f"Stock can't be more than {MAX_NUMBER:,}. Available now: {prev_qty:,}."
+            )
 
         conn.execute(
             "UPDATE products SET quantity = ?, updated_at = ? WHERE id = ?",
@@ -262,7 +289,7 @@ async def record_stock_operation(
                 delta,
                 prev_qty,
                 new_qty,
-                body.reason.strip(),
+                body.reason,
                 user["id"],
                 now,
             ),
@@ -296,8 +323,8 @@ async def record_stock_operation(
 
 @router.get("/inventory/transactions")
 def list_inventory_transactions(
-    product_id: Optional[int] = Query(default=None),
-    limit: int = Query(default=50, le=200),
+    product_id: Optional[RecordId] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
     user: dict = Depends(get_current_user),
 ):
     query = """
@@ -338,9 +365,8 @@ def list_customers(
     """
     params: list = [today_str, user["business_id"]]
     if search:
-        like = f"%{search.lower()}%"
-        query += " AND (LOWER(c.company_name) LIKE ? OR LOWER(c.contact_name) LIKE ? OR LOWER(c.enquiry_topic) LIKE ?)"
-        params.extend([like, like, like])
+        query += " AND contains(?, c.company_name, c.contact_name, c.enquiry_topic)"
+        params.append(search)
     if status_filter and status_filter != "All":
         query += " AND c.status = ?"
         params.append(status_filter)
@@ -367,16 +393,16 @@ async def create_customer(body: CustomerCreate, user: dict = Depends(get_current
             """,
             (
                 user["business_id"],
-                body.company_name.strip(),
-                body.contact_name.strip(),
-                body.email.strip(),
-                body.phone.strip(),
+                body.company_name,
+                body.contact_name,
+                body.email,
+                body.phone,
                 body.status,
-                body.enquiry_topic.strip(),
+                body.enquiry_topic,
                 body.follow_up_date,
                 body.estimated_value,
                 user["id"],
-                body.notes.strip(),
+                body.notes,
                 now,
                 now,
             ),
@@ -401,7 +427,7 @@ async def create_customer(body: CustomerCreate, user: dict = Depends(get_current
 
 
 @router.put("/crm/customers/{customer_id}")
-async def update_customer(customer_id: int, body: CustomerUpdate, user: dict = Depends(get_current_user)):
+async def update_customer(customer_id: RecordId, body: CustomerUpdate, user: dict = Depends(get_current_user)):
     with db_session() as conn:
         existing = conn.execute(
             "SELECT * FROM customers WHERE id = ? AND business_id = ?",
@@ -427,11 +453,13 @@ async def update_customer(customer_id: int, body: CustomerUpdate, user: dict = D
             f"Updated CRM profile for {updated['company_name']}.",
         )
     await broadcaster.publish("customer_updated", {"customer_id": customer_id})
+    if new_alert:
+        await broadcaster.publish("notification_created", new_alert)
     return {"customer": dict(updated), "alert": new_alert}
 
 
 @router.get("/crm/customers/{customer_id}/interactions")
-def list_customer_interactions(customer_id: int, user: dict = Depends(get_current_user)):
+def list_customer_interactions(customer_id: RecordId, user: dict = Depends(get_current_user)):
     with db_session() as conn:
         rows = conn.execute(
             """
@@ -448,7 +476,7 @@ def list_customer_interactions(customer_id: int, user: dict = Depends(get_curren
 
 @router.post("/crm/customers/{customer_id}/interactions", status_code=status.HTTP_201_CREATED)
 async def add_customer_interaction(
-    customer_id: int,
+    customer_id: RecordId,
     body: InteractionCreate,
     user: dict = Depends(get_current_user),
 ):
@@ -466,8 +494,18 @@ async def add_customer_interaction(
                 business_id, customer_id, interaction_type, summary, outcome, created_by, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (user["business_id"], customer_id, body.interaction_type, body.summary.strip(), body.outcome.strip(), user["id"], now),
+            (user["business_id"], customer_id, body.interaction_type, body.summary, body.outcome, user["id"], now),
         )
+        new_alert = None
+        details = f"Logged {body.interaction_type} with {cust['company_name']}: {body.summary}"
+        if body.next_follow_up_date:
+            conn.execute(
+                "UPDATE customers SET follow_up_date = ?, updated_at = ? WHERE id = ?",
+                (body.next_follow_up_date, now, customer_id),
+            )
+            cust = conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+            new_alert = sync_customer_alert(conn, user["business_id"], cust)
+            details += f" (next follow-up: {body.next_follow_up_date})"
         log_activity(
             conn,
             user["business_id"],
@@ -476,11 +514,13 @@ async def add_customer_interaction(
             "CRM_INTERACTION",
             "customer",
             customer_id,
-            f"Logged {body.interaction_type} with {cust['company_name']}: {body.summary}",
+            details,
         )
         row = conn.execute("SELECT * FROM customer_interactions WHERE id = ?", (cur.lastrowid,)).fetchone()
     await broadcaster.publish("customer_updated", {"customer_id": customer_id})
-    return {"interaction": dict(row)}
+    if new_alert:
+        await broadcaster.publish("notification_created", new_alert)
+    return {"interaction": dict(row), "customer": dict(cust), "alert": new_alert}
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +529,7 @@ async def add_customer_interaction(
 @router.get("/employees")
 def list_employees(
     department: str = Query(default=""),
-    attendance_date: Optional[str] = Query(default=None),
+    attendance_date: Optional[Day] = Query(default=None),
     user: dict = Depends(get_current_user),
 ):
     target_date = attendance_date or date.today().isoformat()
@@ -529,10 +569,11 @@ async def create_employee(
     user: dict = Depends(require_roles(["administrator", "manager"])),
 ):
     now = utc_now_iso()
+    employee_code = body.employee_code.upper()
     with db_session() as conn:
-        dup = conn.execute("SELECT id FROM employees WHERE employee_code = ?", (body.employee_code.strip(),)).fetchone()
+        dup = conn.execute("SELECT id FROM employees WHERE employee_code = ?", (employee_code,)).fetchone()
         if dup:
-            raise HTTPException(status_code=400, detail=f"Employee ID '{body.employee_code}' already exists.")
+            raise HTTPException(status_code=400, detail=f"Employee ID '{employee_code}' already exists.")
         cur = conn.execute(
             """
             INSERT INTO employees (
@@ -541,11 +582,11 @@ async def create_employee(
             """,
             (
                 user["business_id"],
-                body.employee_code.strip().upper(),
-                body.full_name.strip(),
-                body.email.strip(),
-                body.department.strip(),
-                body.designation.strip(),
+                employee_code,
+                body.full_name,
+                body.email,
+                body.department,
+                body.designation,
                 body.status,
                 date.today().isoformat(),
                 now,
@@ -561,7 +602,7 @@ async def create_employee(
             "EMPLOYEE_REGISTERED",
             "employee",
             eid,
-            f"Registered employee {body.full_name} ({body.employee_code}) in {body.department}.",
+            f"Registered employee {body.full_name} ({employee_code}) in {body.department}.",
         )
     await broadcaster.publish("attendance_updated", {"employee_id": eid})
     return {"employee": dict(row)}
@@ -569,12 +610,20 @@ async def create_employee(
 
 @router.post("/employees/attendance")
 async def record_attendance(body: AttendanceActionRequest, user: dict = Depends(get_current_user)):
-    target_date = body.attendance_date or date.today().isoformat()
+    today_str = date.today().isoformat()
+    target_date = body.attendance_date or today_str
     now_time = datetime.now().strftime("%H:%M")
     now_iso = utc_now_iso()
 
-    if body.action == "correct" and user["role"] not in ("administrator", "manager"):
-        raise HTTPException(status_code=403, detail="Only administrators or managers can correct attendance records.")
+    if user["role"] not in ("administrator", "manager"):
+        if body.action == "correct":
+            raise HTTPException(status_code=403, detail="Only administrators or managers can correct attendance records.")
+        if target_date != today_str or body.check_in or body.check_out:
+            raise HTTPException(status_code=403, detail="Only administrators or managers can choose the date or time.")
+    if target_date > today_str:
+        raise HTTPException(status_code=400, detail="Attendance can't be recorded for a day that hasn't come yet.")
+    if target_date != today_str and body.action != "correct":
+        raise HTTPException(status_code=400, detail="Another day can only be changed with a correction, so that it is logged as one.")
 
     with db_session() as conn:
         emp = conn.execute(
@@ -590,6 +639,11 @@ async def record_attendance(body: AttendanceActionRequest, user: dict = Depends(
         ).fetchone()
 
         if body.action == "check_in":
+            if existing and existing["check_in"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{emp['full_name']} already checked in at {existing['check_in']}. A manager can correct the record if that is wrong.",
+                )
             cin = body.check_in or now_time
             st = "late" if cin > "09:15" else "present"
             if existing:
@@ -618,8 +672,13 @@ async def record_attendance(body: AttendanceActionRequest, user: dict = Depends(
             )
         elif body.action == "check_out":
             cout = body.check_out or now_time
-            if not existing:
+            if not existing or not existing["check_in"]:
                 raise HTTPException(status_code=400, detail="Cannot check out before checking in for this date.")
+            if cout < existing["check_in"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{emp['full_name']} checked in at {existing['check_in']}, so the check-out can't be at {cout}. A manager can correct the record.",
+                )
             conn.execute(
                 "UPDATE attendance SET check_out = ?, updated_at = ? WHERE id = ?",
                 (cout, now_iso, existing["id"]),
@@ -638,6 +697,13 @@ async def record_attendance(body: AttendanceActionRequest, user: dict = Depends(
             new_status = body.status or (existing["status"] if existing else "present")
             cin = body.check_in if body.check_in is not None else (existing["check_in"] if existing else None)
             cout = body.check_out if body.check_out is not None else (existing["check_out"] if existing else None)
+            if new_status == "absent":
+                cin = cout = None
+            cin, cout = cin or None, cout or None  # an emptied time clears what was recorded
+            if cout and not cin:
+                raise HTTPException(status_code=400, detail="A check-out time needs a check-in time.")
+            if cout and cout < cin:
+                raise HTTPException(status_code=400, detail="The check-out time can't be before the check-in time.")
             if existing:
                 conn.execute(
                     """
@@ -678,7 +744,7 @@ async def record_attendance(body: AttendanceActionRequest, user: dict = Depends(
 
 @router.get("/employees/attendance/report")
 def attendance_report(
-    attendance_date: Optional[str] = Query(default=None),
+    attendance_date: Optional[Day] = Query(default=None),
     user: dict = Depends(get_current_user),
 ):
     target_date = attendance_date or date.today().isoformat()
@@ -712,7 +778,7 @@ def attendance_report(
 # SUPPLY CHAIN & SHIPMENT TRACKING
 # ---------------------------------------------------------------------------
 @router.get("/supply-chain/suppliers")
-def list_suppliers(user: dict = Depends(get_current_user)):
+def list_suppliers(user: dict = Depends(require_roles(["administrator", "manager"]))):
     with db_session() as conn:
         rows = conn.execute(
             "SELECT * FROM suppliers WHERE business_id = ? ORDER BY rating DESC, name ASC",
@@ -736,11 +802,11 @@ async def create_supplier(
             """,
             (
                 user["business_id"],
-                body.name.strip(),
-                body.contact_name.strip(),
-                body.email.strip(),
-                body.phone.strip(),
-                body.country.strip(),
+                body.name,
+                body.contact_name,
+                body.email,
+                body.phone,
+                body.country,
                 body.lead_time_days,
                 body.rating,
                 body.status,
@@ -765,7 +831,7 @@ async def create_supplier(
 @router.get("/supply-chain/orders")
 def list_orders(
     status_filter: str = Query(default=""),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles(["administrator", "manager"])),
 ):
     query = """
         SELECT o.*, s.name AS supplier_name
@@ -792,11 +858,13 @@ async def create_order(
     now = utc_now_iso()
     today_str = date.today().isoformat()
     initial_status = "delayed" if body.expected_delivery_date < today_str else "placed"
-    tracking = body.tracking_code or f"TRK-{body.order_number[-5:]}"
+    order_number = body.order_number.upper()
+    tracking = body.tracking_code or f"TRK-{order_number[-5:]}"
     with db_session() as conn:
-        dup = conn.execute("SELECT id FROM orders WHERE order_number = ?", (body.order_number.strip(),)).fetchone()
+        dup = conn.execute("SELECT id FROM orders WHERE order_number = ?", (order_number,)).fetchone()
         if dup:
-            raise HTTPException(status_code=400, detail=f"Order number '{body.order_number}' already exists.")
+            raise HTTPException(status_code=400, detail=f"Order number '{order_number}' already exists.")
+        check_supplier(conn, user["business_id"], body.supplier_id)
         cur = conn.execute(
             """
             INSERT INTO orders (
@@ -808,16 +876,16 @@ async def create_order(
             (
                 user["business_id"],
                 body.supplier_id,
-                body.order_number.strip().upper(),
-                body.title.strip(),
-                body.items_summary.strip(),
+                order_number,
+                body.title,
+                body.items_summary,
                 body.total_amount,
                 initial_status,
                 today_str,
                 body.expected_delivery_date,
                 tracking,
-                body.carrier.strip(),
-                body.notes.strip(),
+                body.carrier,
+                body.notes,
                 now,
                 now,
             ),
@@ -843,9 +911,9 @@ async def create_order(
 
 @router.patch("/supply-chain/orders/{order_id}/status")
 async def update_order_status(
-    order_id: int,
+    order_id: RecordId,
     body: OrderStatusUpdate,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles(["administrator", "manager"])),
 ):
     now = utc_now_iso()
     with db_session() as conn:
@@ -856,6 +924,7 @@ async def update_order_status(
         if not existing:
             raise HTTPException(status_code=404, detail="Order not found.")
 
+        new_status = body.status or existing["status"]
         actual_deliv = date.today().isoformat() if body.status == "delivered" else existing["actual_delivery_date"]
         exp_date = body.expected_delivery_date or existing["expected_delivery_date"]
         notes = body.notes if body.notes is not None else existing["notes"]
@@ -866,10 +935,17 @@ async def update_order_status(
             SET status = ?, expected_delivery_date = ?, actual_delivery_date = ?, notes = ?, updated_at = ?
             WHERE id = ?
             """,
-            (body.status, exp_date, actual_deliv, notes, now, order_id),
+            (new_status, exp_date, actual_deliv, notes, now, order_id),
         )
         updated = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
         new_alert = sync_order_alert(conn, user["business_id"], updated)
+        # The sync puts a past-due order back to 'delayed', so report what was actually saved.
+        updated = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        changes = [
+            f"{label} from '{existing[field]}' to '{updated[field]}'"
+            for field, label in (("status", "status"), ("expected_delivery_date", "expected delivery"))
+            if existing[field] != updated[field]
+        ]
         log_activity(
             conn,
             user["business_id"],
@@ -878,9 +954,9 @@ async def update_order_status(
             "ORDER_STATUS_UPDATED",
             "order",
             order_id,
-            f"Updated {updated['order_number']} status from '{existing['status']}' to '{body.status}'.",
+            f"Updated {updated['order_number']}: {' and '.join(changes) or 'nothing changed'}.",
         )
-    await broadcaster.publish("order_updated", {"order_id": order_id, "status": body.status})
+    await broadcaster.publish("order_updated", {"order_id": order_id, "status": updated["status"]})
     if new_alert:
         await broadcaster.publish("notification_created", new_alert)
     return {"order": dict(updated), "alert": new_alert}
@@ -912,7 +988,7 @@ def list_notifications(
 
 
 @router.patch("/notifications/{notification_id}/read")
-async def mark_notification_read(notification_id: int, user: dict = Depends(get_current_user)):
+async def mark_notification_read(notification_id: RecordId, user: dict = Depends(get_current_user)):
     with db_session() as conn:
         row = conn.execute(
             "SELECT * FROM notifications WHERE id = ? AND business_id = ?",

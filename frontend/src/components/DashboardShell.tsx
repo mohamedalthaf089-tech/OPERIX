@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../api';
 import { COUNTRY_CURRENCIES, useCurrency } from '../currency';
+import { useData } from '../hooks';
+import { listenForUpdates } from '../liveUpdates';
 import { User } from '../types';
 import { AnalyticsReportsView } from './AnalyticsReportsView';
 import { CrmView } from './CrmView';
@@ -48,48 +50,51 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ user, onUserUpda
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
-  const [unreadCount, setUnreadCount] = useState(0);
   const [sseConnected, setSseConnected] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const bumpRefresh = () => setRefreshTrigger((n) => n + 1);
 
-  const fetchUnreadCount = async () => {
-    try {
-      const res = await apiRequest<{ unread_count: number }>('/api/notifications');
-      setUnreadCount(res.unread_count);
-    } catch {
-      // ignore
-    }
-  };
+  const { data: notifications } = useData<{ unread_count: number }>('/api/notifications', refreshTrigger);
+  const unreadCount = notifications?.unread_count ?? 0;
 
   useEffect(() => {
-    fetchUnreadCount();
-  }, [refreshTrigger]);
+    let toastTimer: number | undefined;
+    let stopped = false;
 
-  // Real-time Server-Sent Events (SSE) subscription
-  useEffect(() => {
-    const es = new EventSource('/api/events/stream');
-    es.onopen = () => setSseConnected(true);
-    es.onerror = () => setSseConnected(false);
-    es.onmessage = (evt) => {
+    // An administrator may have changed this person's role
+    const refreshUser = async () => {
       try {
-        const parsed = JSON.parse(evt.data);
-        if (parsed.type === 'connected') {
-          setSseConnected(true);
-          return;
-        }
-        if (parsed.type === 'notification_created' && parsed.payload?.title) {
-          setToastMsg(`Live Alert: ${parsed.payload.title}`);
-          setTimeout(() => setToastMsg(null), 5000);
-        }
-        bumpRefresh();
+        const res = await apiRequest<{ user: User }>('/api/auth/me');
+        if (!stopped) onUserUpdated(res.user);
       } catch {
-        // ignore keepalive
+        // Tried again at the next change or reconnect
       }
     };
-    return () => es.close();
-  }, []);
+
+    const stopListening = listenForUpdates({
+      onStatus: setSseConnected,
+      onMissedUpdates: () => {
+        refreshUser();
+        bumpRefresh();
+      },
+      onEvent: ({ type, payload }) => {
+        if (type === 'notification_created' && payload?.title) {
+          setToastMsg(`Live Alert: ${payload.title}`);
+          window.clearTimeout(toastTimer);
+          toastTimer = window.setTimeout(() => setToastMsg(null), 5000);
+        }
+        if (type === 'user_access_updated' && payload?.user_id === user.id) refreshUser();
+        bumpRefresh();
+      },
+    });
+
+    return () => {
+      stopped = true;
+      window.clearTimeout(toastTimer);
+      stopListening();
+    };
+  }, [user.id]);
 
   const allNavItems: Array<{
     id: NavTab;
@@ -117,7 +122,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ user, onUserUpda
   }, [user.role, activeTab]);
 
   return (
-    <div className="relative min-h-screen bg-black text-white flex overflow-hidden">
+    <div className="relative h-dvh bg-black text-white flex overflow-hidden">
       {/* Same Full-Bleed Background Video (dimmed for data readability) */}
       <div className="fixed inset-0 bg-black z-0 pointer-events-none" aria-hidden="true">
         <video className="w-full h-full object-cover opacity-30" autoPlay muted loop playsInline>
@@ -210,7 +215,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ user, onUserUpda
 
       {/* Main Content Area */}
       <div className="relative z-10 flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-30 border-b border-white/10 bg-black/70 backdrop-blur-xl px-4 sm:px-6 py-3 flex items-center justify-between">
+        <header className="sticky top-0 z-30 border-b border-white/10 bg-black/70 backdrop-blur-xl px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <button
               onClick={() => setSidebarOpen(true)}
@@ -223,12 +228,12 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ user, onUserUpda
             </h1>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             <select
               aria-label="Country and currency"
               value={countryCode}
               onChange={(e) => setCountryCode(e.target.value)}
-              className="rounded-full border border-white/25 bg-[#28282a] px-3 py-1 text-xs font-medium text-white focus:border-white/60 focus:outline-none cursor-pointer"
+              className="min-w-0 rounded-full border border-white/25 bg-[#28282a] px-3 py-1 text-xs font-medium text-white focus:border-white/60 focus:outline-none cursor-pointer"
             >
               {COUNTRY_CURRENCIES.map((c) => (
                 <option key={c.code} value={c.code}>
@@ -238,7 +243,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ user, onUserUpda
             </select>
 
             <span
-              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium border ${
+              className={`hidden sm:inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium border ${
                 sseConnected
                   ? 'bg-[#28282a] border-white/35 text-white'
                   : 'bg-[#28282a] border-white/15 text-[#8e8e8e]'
@@ -250,7 +255,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ user, onUserUpda
 
             <button
               onClick={() => setActiveTab('notifications')}
-              className="relative rounded-full border border-white/25 bg-[#28282a] p-2 text-white hover:bg-white hover:text-black transition-colors cursor-pointer"
+              className="relative shrink-0 rounded-full border border-white/25 bg-[#28282a] p-2 text-white hover:bg-white hover:text-black transition-colors cursor-pointer"
               title="Notifications"
             >
               <Bell className="h-4 w-4" />
@@ -272,7 +277,8 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ user, onUserUpda
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto">
+        {/* Keyed by tab so each screen opens at the top instead of at the last screen's scroll position */}
+        <main key={activeTab} className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto">
           {activeTab === 'overview' && (
             <OverviewView
               user={user}

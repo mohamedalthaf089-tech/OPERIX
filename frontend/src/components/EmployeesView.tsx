@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle, Clock, Edit, LogIn, LogOut, UserPlus } from 'lucide-react';
 import { apiRequest } from '../api';
+import { localDate } from '../dates';
+import { useData, useSaving } from '../hooks';
 import { ActivityLog, Employee, User } from '../types';
+import { ErrorMessage } from './ErrorMessage';
 
 interface EmployeesViewProps {
   user: User;
@@ -9,15 +12,163 @@ interface EmployeesViewProps {
   onDataChanged: () => void;
 }
 
+interface AttendanceRecord {
+  status: NonNullable<Employee['today_status']>;
+  check_in: string;
+  check_out: string;
+  notes: string;
+}
+
+const NO_RECORD: AttendanceRecord = { status: 'present', check_in: '', check_out: '', notes: '' };
+
+interface CorrectionModalProps {
+  employee: Employee;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}
+
+const CorrectionModal: React.FC<CorrectionModalProps> = ({ employee, onClose, onSaved }) => {
+  const [day, setDay] = useState(localDate());
+  const [record, setRecord] = useState(NO_RECORD);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const { saving, runSave } = useSaving();
+
+  // Starts from what is recorded for the chosen day. Not with useData: a live update must not replace what is being typed.
+  useEffect(() => {
+    setRecord(NO_RECORD);
+    setLoading(true);
+    setError(null);
+    if (day < '2000') return; // empty, or a year that is still being typed
+    let isCurrent = true;
+    apiRequest<{ items: Employee[] }>(`/api/employees?attendance_date=${day}`)
+      .then(({ items }) => {
+        if (!isCurrent) return;
+        const found = items.find((e) => e.id === employee.id);
+        if (found?.today_status) {
+          setRecord({
+            status: found.today_status,
+            check_in: found.check_in ?? '',
+            check_out: found.check_out ?? '',
+            notes: found.attendance_notes ?? '',
+          });
+        }
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (isCurrent) setError(err instanceof Error ? err.message : 'Failed to load that day');
+      });
+    return () => {
+      isCurrent = false;
+    };
+  }, [day, employee.id]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    return runSave(async () => {
+      setError(null);
+      try {
+        await apiRequest('/api/employees/attendance', {
+          method: 'POST',
+          body: JSON.stringify({ employee_id: employee.id, action: 'correct', attendance_date: day, ...record }),
+        });
+        await onSaved();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Correction failed');
+      }
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+      <div className="glass-panel w-full max-w-md rounded-2xl p-6">
+        <h3 className="text-lg font-bold text-white">Correct Attendance: {employee.full_name}</h3>
+        <p className="text-xs text-slate-400 mt-1">All corrections are permanently recorded in the audit log.</p>
+        <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+          <label className="block text-[11px] text-slate-400">
+            Date
+            <input
+              type="date"
+              required
+              max={localDate()}
+              value={day}
+              onChange={(e) => setDay(e.target.value)}
+              className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
+            />
+          </label>
+          <fieldset disabled={loading || saving} className="space-y-3 disabled:opacity-50">
+            <select
+              value={record.status}
+              onChange={(e) =>
+                setRecord({ ...record, status: e.target.value as AttendanceRecord['status'] })
+              }
+              className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
+            >
+              <option value="present">Present</option>
+              <option value="late">Late</option>
+              <option value="half_day">Half Day</option>
+              <option value="absent">Absent</option>
+            </select>
+            {record.status !== 'absent' && (
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block text-[11px] text-slate-400">
+                  Check-In
+                  <input
+                    type="time"
+                    value={record.check_in}
+                    onChange={(e) => setRecord({ ...record, check_in: e.target.value })}
+                    className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
+                  />
+                </label>
+                <label className="block text-[11px] text-slate-400">
+                  Check-Out
+                  <input
+                    type="time"
+                    value={record.check_out}
+                    onChange={(e) => setRecord({ ...record, check_out: e.target.value })}
+                    className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
+                  />
+                </label>
+              </div>
+            )}
+            <input
+              required
+              placeholder="Correction reason..."
+              value={record.notes}
+              onChange={(e) => setRecord({ ...record, notes: e.target.value })}
+              className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
+            />
+          </fieldset>
+          <ErrorMessage message={error} />
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={loading || saving}
+              className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+            >
+              Save Correction
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
 export const EmployeesView: React.FC<EmployeesViewProps> = ({ user, refreshTrigger, onDataChanged }) => {
-  const [employees, setEmployees] = useState<Employee[]>([]);
-  const [departments, setDepartments] = useState<string[]>([]);
   const [department, setDepartment] = useState('All');
-  const [summary, setSummary] = useState<Record<string, number>>({});
-  const [correctionLogs, setCorrectionLogs] = useState<ActivityLog[]>([]);
   const [showAddModal, setShowAddModal] = useState(false);
   const [correctingEmp, setCorrectingEmp] = useState<Employee | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const [newEmp, setNewEmp] = useState({
     employee_code: '',
@@ -27,88 +178,58 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({ user, refreshTrigg
     designation: '',
   });
 
-  const [correctionForm, setCorrectionForm] = useState({
-    status: 'present' as 'present' | 'absent' | 'late' | 'half_day',
-    check_in: '08:45',
-    check_out: '17:30',
-    notes: '',
-  });
-
   const canManageHR = user.role === 'administrator' || user.role === 'manager';
 
-  const loadData = async () => {
-    try {
-      const [empRes, repRes] = await Promise.all([
-        apiRequest<{ items: Employee[]; departments: string[] }>(
-          `/api/employees?department=${encodeURIComponent(department)}`
-        ),
-        apiRequest<{ summary: Record<string, number>; correction_logs: ActivityLog[] }>(
-          '/api/employees/attendance/report'
-        ),
-      ]);
-      setEmployees(empRes.items);
-      setDepartments(empRes.departments);
-      setSummary(repRes.summary);
-      setCorrectionLogs(repRes.correction_logs);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load employees');
-    }
+  const { saving, runSave } = useSaving();
+
+  const employeeList = useData<{ items: Employee[]; departments: string[] }>(
+    `/api/employees?department=${encodeURIComponent(department)}`,
+    refreshTrigger
+  );
+  const report = useData<{ summary: Record<string, number>; correction_logs: ActivityLog[] }>(
+    '/api/employees/attendance/report',
+    refreshTrigger
+  );
+  const employees = employeeList.data?.items ?? [];
+  const departments = employeeList.data?.departments ?? [];
+  const summary = report.data?.summary ?? {};
+  const correctionLogs = report.data?.correction_logs ?? [];
+
+  const refresh = async () => {
+    await Promise.all([employeeList.reload(), report.reload()]);
+    onDataChanged();
   };
 
-  useEffect(() => {
-    loadData();
-  }, [department, refreshTrigger]);
+  const handleAttendanceAction = (employeeId: number, action: 'check_in' | 'check_out') =>
+    runSave(async () => {
+      setError(null);
+      try {
+        await apiRequest('/api/employees/attendance', {
+          method: 'POST',
+          body: JSON.stringify({ employee_id: employeeId, action }),
+        });
+        await refresh();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Attendance action failed');
+      }
+    });
 
-  const handleAttendanceAction = async (employeeId: number, action: 'check_in' | 'check_out') => {
-    setError(null);
-    try {
-      await apiRequest('/api/employees/attendance', {
-        method: 'POST',
-        body: JSON.stringify({ employee_id: employeeId, action }),
-      });
-      await loadData();
-      onDataChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Attendance action failed');
-    }
-  };
-
-  const handleCorrectionSubmit = async (e: React.FormEvent) => {
+  const handleCreateEmployee = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!correctingEmp) return;
-    setError(null);
-    try {
-      await apiRequest('/api/employees/attendance', {
-        method: 'POST',
-        body: JSON.stringify({
-          employee_id: correctingEmp.id,
-          action: 'correct',
-          ...correctionForm,
-        }),
-      });
-      setCorrectingEmp(null);
-      await loadData();
-      onDataChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Correction failed');
-    }
-  };
-
-  const handleCreateEmployee = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    try {
-      await apiRequest('/api/employees', {
-        method: 'POST',
-        body: JSON.stringify(newEmp),
-      });
-      setShowAddModal(false);
-      setNewEmp({ employee_code: '', full_name: '', email: '', department: 'Operations', designation: '' });
-      await loadData();
-      onDataChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to register employee');
-    }
+    return runSave(async () => {
+      setFormError(null);
+      try {
+        await apiRequest('/api/employees', {
+          method: 'POST',
+          body: JSON.stringify(newEmp),
+        });
+        setShowAddModal(false);
+        setNewEmp({ employee_code: '', full_name: '', email: '', department: 'Operations', designation: '' });
+        await refresh();
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : 'Failed to register employee');
+      }
+    });
   };
 
   return (
@@ -131,7 +252,10 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({ user, refreshTrigg
           </select>
           {canManageHR && (
             <button
-              onClick={() => setShowAddModal(true)}
+              onClick={() => {
+                setFormError(null);
+                setShowAddModal(true);
+              }}
               className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
             >
               <UserPlus className="h-4 w-4" /> Register Employee
@@ -140,11 +264,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({ user, refreshTrigg
         </div>
       </div>
 
-      {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
-          {error}
-        </div>
-      )}
+      <ErrorMessage message={error ?? employeeList.error ?? report.error} />
 
       {/* Daily Summary Pills */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -189,6 +309,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({ user, refreshTrigg
                           ? 'bg-emerald-500/15 text-emerald-300'
                           : emp.today_status === 'late'
                           ? 'bg-amber-500/15 text-amber-300'
+                          : emp.today_status === 'half_day'
+                          ? 'bg-sky-500/15 text-sky-300'
                           : emp.today_status === 'absent'
                           ? 'bg-rose-500/15 text-rose-300'
                           : 'bg-slate-800 text-slate-400'
@@ -207,27 +329,21 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({ user, refreshTrigg
                     <div className="inline-flex items-center gap-1.5">
                       <button
                         onClick={() => handleAttendanceAction(emp.id, 'check_in')}
-                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
+                        disabled={saving}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/25 cursor-pointer disabled:opacity-50"
                       >
                         <LogIn className="h-3 w-3" /> In
                       </button>
                       <button
                         onClick={() => handleAttendanceAction(emp.id, 'check_out')}
-                        className="inline-flex items-center gap-1 rounded-lg bg-blue-500/15 border border-blue-500/30 px-2.5 py-1 text-xs text-cyan-300 hover:bg-blue-500/25 cursor-pointer"
+                        disabled={saving}
+                        className="inline-flex items-center gap-1 rounded-lg bg-blue-500/15 border border-blue-500/30 px-2.5 py-1 text-xs text-cyan-300 hover:bg-blue-500/25 cursor-pointer disabled:opacity-50"
                       >
                         <LogOut className="h-3 w-3" /> Out
                       </button>
                       {canManageHR && (
                         <button
-                          onClick={() => {
-                            setCorrectingEmp(emp);
-                            setCorrectionForm({
-                              status: emp.today_status || 'present',
-                              check_in: emp.check_in || '08:45',
-                              check_out: emp.check_out || '17:30',
-                              notes: emp.attendance_notes || '',
-                            });
-                          }}
+                          onClick={() => setCorrectingEmp(emp)}
                           className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
                           title="Correct attendance record"
                         >
@@ -307,17 +423,20 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({ user, refreshTrigg
                   className="rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
                 />
               </div>
+              <ErrorMessage message={formError} />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowAddModal(false)}
-                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
+                  disabled={saving}
+                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                  disabled={saving}
+                  className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
                 >
                   Register
                 </button>
@@ -327,67 +446,15 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({ user, refreshTrigg
         </div>
       )}
 
-      {/* Correct Attendance Modal */}
       {correctingEmp && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="glass-panel w-full max-w-md rounded-2xl p-6">
-            <h3 className="text-lg font-bold text-white">Correct Attendance: {correctingEmp.full_name}</h3>
-            <p className="text-xs text-slate-400 mt-1">All corrections are permanently recorded in the audit log.</p>
-            <form onSubmit={handleCorrectionSubmit} className="mt-4 space-y-3">
-              <select
-                value={correctionForm.status}
-                onChange={(e) =>
-                  setCorrectionForm({
-                    ...correctionForm,
-                    status: e.target.value as 'present' | 'absent' | 'late' | 'half_day',
-                  })
-                }
-                className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
-              >
-                <option value="present">Present</option>
-                <option value="late">Late</option>
-                <option value="half_day">Half Day</option>
-                <option value="absent">Absent</option>
-              </select>
-              <div className="grid grid-cols-2 gap-3">
-                <input
-                  placeholder="Check-In (HH:MM)"
-                  value={correctionForm.check_in}
-                  onChange={(e) => setCorrectionForm({ ...correctionForm, check_in: e.target.value })}
-                  className="rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
-                />
-                <input
-                  placeholder="Check-Out (HH:MM)"
-                  value={correctionForm.check_out}
-                  onChange={(e) => setCorrectionForm({ ...correctionForm, check_out: e.target.value })}
-                  className="rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
-                />
-              </div>
-              <input
-                required
-                placeholder="Correction reason..."
-                value={correctionForm.notes}
-                onChange={(e) => setCorrectionForm({ ...correctionForm, notes: e.target.value })}
-                className="w-full rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-2 text-sm text-white"
-              />
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setCorrectingEmp(null)}
-                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
-                >
-                  Save Correction
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <CorrectionModal
+          employee={correctingEmp}
+          onClose={() => setCorrectingEmp(null)}
+          onSaved={async () => {
+            setCorrectingEmp(null);
+            await refresh();
+          }}
+        />
       )}
     </div>
   );

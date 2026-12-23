@@ -25,14 +25,16 @@ class EventBroadcaster:
 
     async def publish(self, event_type: str, payload: Dict[str, Any]) -> None:
         message = json.dumps({"type": event_type, "payload": payload, "timestamp": utc_now_iso()})
-        dead: List[asyncio.Queue] = []
-        for q in self._subscribers:
+        for q in list(self._subscribers):
             try:
                 q.put_nowait(message)
             except asyncio.QueueFull:
-                dead.append(q)
-        for q in dead:
-            self.unsubscribe(q)
+                # This page is too far behind to get every update. None ends its stream (see event_stream);
+                # the page then reconnects and loads everything again.
+                self.unsubscribe(q)
+                while not q.empty():
+                    q.get_nowait()
+                q.put_nowait(None)
 
 
 broadcaster = EventBroadcaster()
@@ -155,7 +157,11 @@ def sync_order_alert(conn, business_id: int, order_row) -> Optional[dict]:
             conn,
             business_id=business_id,
             title=f"Delayed Shipment: {order_row['order_number']}",
-            description=f"{order_row['title']} had expected delivery on {order_row['expected_delivery_date']}.",
+            description=(
+                f"{order_row['title']} was due on {order_row['expected_delivery_date']}."
+                if is_past_due
+                else f"{order_row['title']} is marked as delayed. Expected delivery: {order_row['expected_delivery_date']}."
+            ),
             priority="critical",
             category="supply_chain",
             related_entity_type="order",
@@ -184,6 +190,48 @@ def sync_customer_alert(conn, business_id: int, customer_row) -> Optional[dict]:
         )
     resolve_alert(conn, business_id, dedup_key)
     return None
+
+
+def raise_overdue_alerts(conn) -> List[dict]:
+    """
+    Flag orders and follow-ups whose date has passed since they were last saved.
+    Anything already flagged is left alone, so existing alerts keep their original time.
+    """
+    today_str = date.today().isoformat()
+    orders = conn.execute(
+        "SELECT * FROM orders WHERE status NOT IN ('delivered', 'delayed') AND expected_delivery_date < ?",
+        (today_str,),
+    ).fetchall()
+    customers = conn.execute(
+        """
+        SELECT * FROM customers c
+        WHERE c.status IN ('lead', 'prospect', 'at_risk') AND c.follow_up_date < ?
+          AND NOT EXISTS (
+              SELECT 1 FROM notifications n
+              WHERE n.business_id = c.business_id
+                AND n.dedup_key = 'overdue_followup:customer:' || c.id
+                AND n.is_resolved = 0
+          )
+        """,
+        (today_str,),
+    ).fetchall()
+    alerts = [sync_order_alert(conn, o["business_id"], o) for o in orders]
+    alerts += [sync_customer_alert(conn, c["business_id"], c) for c in customers]
+    return [a for a in alerts if a]
+
+
+def count_workforce(conn, business_id: int, day: str) -> int:
+    """Active employees, plus anyone on leave who has a record that day: without them, attendance can pass 100%."""
+    return conn.execute(
+        """
+        SELECT COUNT(*) AS cnt FROM employees e
+        WHERE e.business_id = ? AND (
+            e.status = 'active'
+            OR EXISTS (SELECT 1 FROM attendance a WHERE a.employee_id = e.id AND a.attendance_date = ?)
+        )
+        """,
+        (business_id, day),
+    ).fetchone()["cnt"]
 
 
 def generate_ai_insights(conn, business_id: int) -> Dict[str, Any]:
@@ -309,7 +357,7 @@ def generate_ai_insights(conn, business_id: int) -> Dict[str, Any]:
             ),
             "ai_recommendation": (
                 f"Prioritize outreach to {top_cust['contact_name']} at {top_cust['company_name']} regarding "
-                f"'{top_cust['enquiry_topic']}' and log the interaction outcome to reset the follow-up schedule."
+                f"'{top_cust['enquiry_topic']}', then log the interaction with a next follow-up date."
             ),
             "explanation": "Identified from customers in lead/prospect/at_risk stages with follow_up_date < today.",
         })
@@ -325,14 +373,32 @@ def generate_ai_insights(conn, business_id: int) -> Dict[str, Any]:
         (business_id, today_str),
     ).fetchall()
     att_map = {r["status"]: r["cnt"] for r in att_rows}
-    total_emp = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM employees WHERE business_id = ? AND status = 'active'",
-        (business_id,),
-    ).fetchone()["cnt"]
+    total_emp = count_workforce(conn, business_id, today_str)
     present_cnt = att_map.get("present", 0) + att_map.get("late", 0) + att_map.get("half_day", 0)
     absent_cnt = att_map.get("absent", 0)
     late_cnt = att_map.get("late", 0)
+    unrecorded_cnt = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt FROM employees e
+        WHERE e.business_id = ? AND e.status = 'active'
+          AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.employee_id = e.id AND a.attendance_date = ?)
+        """,
+        (business_id, today_str),
+    ).fetchone()["cnt"]
     rate = round((present_cnt / total_emp) * 100, 1) if total_emp > 0 else 0.0
+
+    if absent_cnt > 0 or late_cnt > 0:
+        attendance_advice = (
+            "Review shift handoff coverage for absent or late personnel and ensure any manual attendance corrections "
+            "are documented in the audit log."
+        )
+    elif unrecorded_cnt > 0:
+        attendance_advice = (
+            f"{unrecorded_cnt} of {total_emp} employees have no attendance record yet today. "
+            "Record their attendance before relying on this rate."
+        )
+    else:
+        attendance_advice = "Attendance is at full operational capacity today; no staffing adjustments needed."
 
     insights.append({
         "id": "insight-hr-attendance",
@@ -340,16 +406,11 @@ def generate_ai_insights(conn, business_id: int) -> Dict[str, Any]:
         "priority": "medium" if (absent_cnt > 1 or late_cnt > 1) else "low",
         "title": f"Workforce Attendance Rate: {rate}% Today",
         "observed_data": (
-            f"{present_cnt} of {total_emp} active employees recorded present/late/half-day today "
-            f"({late_cnt} late, {absent_cnt} absent)."
+            f"{present_cnt} of {total_emp} employees recorded present/late/half-day today "
+            f"({late_cnt} late, {absent_cnt} absent, {unrecorded_cnt} not recorded yet)."
         ),
-        "ai_recommendation": (
-            "Review shift handoff coverage for absent or late personnel and ensure any manual attendance corrections "
-            "are documented in the audit log."
-            if (absent_cnt > 0 or late_cnt > 0)
-            else "Attendance is at full operational capacity today; no staffing adjustments needed."
-        ),
-        "explanation": "Computed from today's attendance records joined against active employee headcount.",
+        "ai_recommendation": attendance_advice,
+        "explanation": "Computed from today's attendance records. Employees on leave count only if they have one.",
     })
 
     # 5. Operational Trend Analysis (Recent Transactions)

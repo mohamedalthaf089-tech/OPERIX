@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   Boxes,
@@ -26,9 +26,10 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { apiRequest } from '../api';
 import { useCurrency } from '../currency';
+import { useData } from '../hooks';
 import { DashboardSummary, User } from '../types';
+import { ErrorMessage } from './ErrorMessage';
 
 interface OverviewViewProps {
   user: User;
@@ -40,73 +41,47 @@ const PIE_COLORS = ['#06D6F5', '#2563EB', '#7C3AED', '#10B981', '#F59E0B', '#EF4
 
 export const OverviewView: React.FC<OverviewViewProps> = ({ user, refreshTrigger, onNavigateModule }) => {
   const { formatMoney, convertAmount, current } = useCurrency();
-  const [data, setData] = useState<DashboardSummary | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [category, setCategory] = useState('All');
+  const [searchText, setSearchText] = useState('');
   const [search, setSearch] = useState('');
   const [days, setDays] = useState(14);
 
-  const loadSummary = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams({
-        category,
-        search,
-        days: String(days),
-      });
-      const res = await apiRequest<DashboardSummary>(`/api/dashboard/summary?${params.toString()}`);
-      setData(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load dashboard');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    loadSummary();
-  }, [category, days, refreshTrigger]);
+  const params = new URLSearchParams({ category, search, days: String(days) });
+  const { data, error, loading, reload } = useData<DashboardSummary>(`/api/dashboard/summary?${params}`, refreshTrigger);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    loadSummary();
+    setSearch(searchText);
   };
 
-  if (loading && !data) {
-    return (
+  if (!data) {
+    return error ? (
+      <ErrorMessage message={error} />
+    ) : (
       <div className="flex h-64 items-center justify-center text-slate-400">
         <RefreshCw className="mr-2 h-5 w-5 animate-spin text-cyan-400" /> Loading operational telemetry...
       </div>
     );
   }
 
-  if (error) {
-    return (
-      <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-rose-200">
-        {error}
-      </div>
-    );
-  }
-
-  if (!data) return null;
-
-  const allKpiCards = [
-    { label: 'Total Products', value: data.kpis.total_products, icon: Boxes, grad: 'from-cyan-500/25 to-blue-600/25 text-cyan-300 border-cyan-400/25', tab: 'inventory', roles: ['administrator', 'manager', 'staff'] },
-    { label: 'Inventory Value', value: formatMoney(data.kpis.inventory_value, 2), icon: DollarSign, grad: 'from-emerald-500/25 to-teal-600/25 text-emerald-300 border-emerald-400/25', tab: 'inventory', roles: ['administrator', 'manager'] },
-    { label: 'Active Customers', value: data.kpis.active_customers, icon: Users, grad: 'from-blue-500/25 to-indigo-600/25 text-blue-300 border-blue-400/25', tab: 'crm', roles: ['administrator', 'manager', 'staff'] },
-    { label: 'Total Employees', value: data.kpis.total_employees, icon: Users, grad: 'from-purple-500/25 to-fuchsia-600/25 text-purple-300 border-purple-400/25', tab: 'employees', roles: ['administrator', 'manager'] },
-    { label: 'Present Today', value: data.kpis.present_today, icon: UserCheck, grad: 'from-emerald-500/25 to-cyan-600/25 text-emerald-300 border-emerald-400/25', tab: 'employees', roles: ['administrator', 'manager', 'staff'] },
-    { label: 'Pending Orders', value: data.kpis.pending_orders, icon: Truck, grad: 'from-sky-500/25 to-blue-600/25 text-sky-300 border-sky-400/25', tab: 'supply_chain', roles: ['administrator', 'manager'] },
-    { label: 'Delayed Shipments', value: data.kpis.delayed_shipments, icon: PackageX, grad: 'from-rose-500/25 to-orange-600/25 text-rose-300 border-rose-400/25', tab: 'supply_chain', roles: ['administrator', 'manager'] },
-    { label: 'Active Alerts', value: data.kpis.active_alerts, icon: AlertTriangle, grad: 'from-amber-500/25 to-rose-600/25 text-amber-300 border-amber-400/25', tab: 'notifications', roles: ['administrator', 'manager', 'staff'] },
-  ];
-
-  const kpiCards = allKpiCards.filter((k) => k.roles.includes(user.role));
+  // The backend leaves out what staff may not see. Go by that, not by the role: it may have changed a moment ago.
+  const { inventory_value } = data.kpis;
+  const { customer_pipeline, order_status } = data.charts;
+  const kpiCards = [
+    { label: 'Total Products', value: data.kpis.total_products, icon: Boxes, grad: 'from-cyan-500/25 to-blue-600/25 text-cyan-300 border-cyan-400/25', tab: 'inventory' },
+    { label: 'Inventory Value', value: inventory_value === undefined ? undefined : formatMoney(inventory_value, 2), icon: DollarSign, grad: 'from-emerald-500/25 to-teal-600/25 text-emerald-300 border-emerald-400/25', tab: 'inventory' },
+    { label: 'Active Customers', value: data.kpis.active_customers, icon: Users, grad: 'from-blue-500/25 to-indigo-600/25 text-blue-300 border-blue-400/25', tab: 'crm' },
+    { label: 'Total Employees', value: data.kpis.total_employees, icon: Users, grad: 'from-purple-500/25 to-fuchsia-600/25 text-purple-300 border-purple-400/25', tab: 'employees' },
+    { label: 'Present Today', value: data.kpis.present_today, icon: UserCheck, grad: 'from-emerald-500/25 to-cyan-600/25 text-emerald-300 border-emerald-400/25', tab: 'employees' },
+    { label: 'Pending Orders', value: data.kpis.pending_orders, icon: Truck, grad: 'from-sky-500/25 to-blue-600/25 text-sky-300 border-sky-400/25', tab: 'supply_chain' },
+    { label: 'Delayed Shipments', value: data.kpis.delayed_shipments, icon: PackageX, grad: 'from-rose-500/25 to-orange-600/25 text-rose-300 border-rose-400/25', tab: 'supply_chain' },
+    { label: 'Active Alerts', value: data.kpis.active_alerts, icon: AlertTriangle, grad: 'from-amber-500/25 to-rose-600/25 text-amber-300 border-amber-400/25', tab: 'notifications' },
+  ].filter((k) => k.value !== undefined);
 
   return (
     <div className="space-y-6">
+      <ErrorMessage message={error} />
+
       {/* Clear Quick-Action Guide for Easy Navigation */}
       <div className="glass-panel rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -165,8 +140,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ user, refreshTrigger
             <input
               type="text"
               placeholder="Filter SKU or product..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
               className="rounded-xl bg-[#070B1A] border border-slate-700/80 pl-9 pr-3 py-1.5 text-sm text-white focus:border-cyan-400 focus:outline-none w-52"
             />
           </form>
@@ -193,7 +168,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ user, refreshTrigger
           </select>
 
           <button
-            onClick={loadSummary}
+            onClick={reload}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-400/50 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
@@ -225,7 +200,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ user, refreshTrigger
                 <k.icon className="h-4 w-4" />
               </div>
             </div>
-            <div className="mt-2.5 text-2xl font-bold tracking-tight text-white">{k.value}</div>
+            {/* Shrink long amounts to fit: the card hides anything wider, which cut off their last digits */}
+            <div className="@container mt-2.5 text-2xl font-bold tracking-tight text-white">
+              <span style={{ fontSize: `min(1em, ${175 / String(k.value).length}cqi)` }}>{k.value}</span>
+            </div>
           </button>
         ))}
       </div>
@@ -279,6 +257,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ user, refreshTrigger
                 />
                 <Bar dataKey="present" name="Present" stackId="a" fill="#10B981" radius={[0, 0, 0, 0]} />
                 <Bar dataKey="late" name="Late" stackId="a" fill="#F59E0B" />
+                <Bar dataKey="half_day" name="Half Day" stackId="a" fill="#38BDF8" />
                 <Bar dataKey="absent" name="Absent" stackId="a" fill="#EF4444" radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
@@ -286,13 +265,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ user, refreshTrigger
         </div>
 
         {/* Customer Pipeline Chart (Administrator & Manager) */}
-        {(user.role === 'administrator' || user.role === 'manager') && (
+        {customer_pipeline && (
           <div className="glass-panel rounded-2xl p-5">
             <h3 className="text-sm font-semibold text-white mb-4">Customer Pipeline Distribution</h3>
             <div className="h-60">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
-                  data={data.charts.customer_pipeline.map((p) => ({ ...p, value: Math.round(convertAmount(p.value)) }))}
+                  data={customer_pipeline.map((p) => ({ ...p, value: Math.round(convertAmount(p.value)) }))}
                   layout="vertical"
                 >
                   <CartesianGrid strokeDasharray="3 3" stroke="#1E293B" />
@@ -311,14 +290,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ user, refreshTrigger
         )}
 
         {/* Order Status Chart (Administrator & Manager) */}
-        {(user.role === 'administrator' || user.role === 'manager') && (
+        {order_status && (
           <div className="glass-panel rounded-2xl p-5">
             <h3 className="text-sm font-semibold text-white mb-4">Supply Chain Order Status</h3>
             <div className="h-60 flex items-center">
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
                   <Pie
-                    data={data.charts.order_status}
+                    data={order_status}
                     dataKey="count"
                     nameKey="status"
                     cx="50%"
@@ -327,7 +306,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ user, refreshTrigger
                     outerRadius={82}
                     paddingAngle={4}
                   >
-                    {data.charts.order_status.map((_, idx) => (
+                    {order_status.map((_, idx) => (
                       <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
                     ))}
                   </Pie>
@@ -339,7 +318,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ user, refreshTrigger
                 </PieChart>
               </ResponsiveContainer>
               <div className="space-y-1.5 pr-4 text-xs">
-                {data.charts.order_status.map((item, idx) => (
+                {order_status.map((item, idx) => (
                   <div key={item.status} className="flex items-center gap-2">
                     <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: PIE_COLORS[idx % PIE_COLORS.length] }} />
                     <span className="capitalize text-slate-300">{item.status.replace('_', ' ')}:</span>

@@ -1,29 +1,17 @@
-import React, { useEffect, useState } from 'react';
+import React from 'react';
 import { Database, RefreshCw, Sparkles, Info } from 'lucide-react';
-import { apiRequest } from '../api';
+import { useCurrency } from '../currency';
+import { useData } from '../hooks';
 import { AIInsightsResponse } from '../types';
+import { ErrorMessage } from './ErrorMessage';
 
 interface AiInsightsViewProps {
   refreshTrigger: number;
 }
 
 export const AiInsightsView: React.FC<AiInsightsViewProps> = ({ refreshTrigger }) => {
-  const [data, setData] = useState<AIInsightsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  const loadInsights = async () => {
-    setLoading(true);
-    try {
-      const res = await apiRequest<AIInsightsResponse>('/api/ai/insights');
-      setData(res);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    loadInsights();
-  }, [refreshTrigger]);
+  const { convertAmountsIn } = useCurrency();
+  const { data, error, loading, reload } = useData<AIInsightsResponse>('/api/ai/insights', refreshTrigger);
 
   return (
     <div className="space-y-6">
@@ -37,13 +25,15 @@ export const AiInsightsView: React.FC<AiInsightsViewProps> = ({ refreshTrigger }
           </p>
         </div>
         <button
-          onClick={loadInsights}
+          onClick={reload}
           className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#101A38] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-cyan-400/50 cursor-pointer"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
           Re-analyze Live Data
         </button>
       </div>
+
+      <ErrorMessage message={error} />
 
       {data && (
         <>
@@ -81,7 +71,7 @@ export const AiInsightsView: React.FC<AiInsightsViewProps> = ({ refreshTrigger }
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-400 mb-1">
                     <Database className="h-3.5 w-3.5" /> Observed Database Facts
                   </div>
-                  <p className="text-xs text-slate-300 leading-relaxed">{ins.observed_data}</p>
+                  <p className="text-xs text-slate-300 leading-relaxed">{convertAmountsIn(ins.observed_data)}</p>
                 </div>
 
                 <div className="rounded-xl bg-blue-600/10 border border-blue-500/30 p-3">

@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Bell, CheckCheck, CheckCircle2 } from 'lucide-react';
 import { apiRequest } from '../api';
+import { useData, useSaving } from '../hooks';
 import { NotificationItem } from '../types';
+import { ErrorMessage } from './ErrorMessage';
 
 interface NotificationsViewProps {
   refreshTrigger: number;
@@ -9,31 +11,29 @@ interface NotificationsViewProps {
 }
 
 export const NotificationsView: React.FC<NotificationsViewProps> = ({ refreshTrigger, onDataChanged }) => {
-  const [items, setItems] = useState<NotificationItem[]>([]);
   const [includeResolved, setIncludeResolved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const { saving, runSave } = useSaving();
+  const { data, error: loadError, reload } = useData<{ items: NotificationItem[] }>(
+    `/api/notifications?include_resolved=${includeResolved}`,
+    refreshTrigger
+  );
+  const items = data?.items ?? [];
 
-  const loadNotifications = async () => {
-    const res = await apiRequest<{ items: NotificationItem[] }>(
-      `/api/notifications?include_resolved=${String(includeResolved)}`
-    );
-    setItems(res.items);
-  };
+  const update = (path: string, method: string) =>
+    runSave(async () => {
+      setError(null);
+      try {
+        await apiRequest(path, { method });
+        await reload();
+        onDataChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to update notifications');
+      }
+    });
 
-  useEffect(() => {
-    loadNotifications();
-  }, [includeResolved, refreshTrigger]);
-
-  const markRead = async (id: number) => {
-    await apiRequest(`/api/notifications/${id}/read`, { method: 'PATCH' });
-    await loadNotifications();
-    onDataChanged();
-  };
-
-  const markAllRead = async () => {
-    await apiRequest('/api/notifications/read-all', { method: 'POST' });
-    await loadNotifications();
-    onDataChanged();
-  };
+  const markRead = (id: number) => update(`/api/notifications/${id}/read`, 'PATCH');
+  const markAllRead = () => update('/api/notifications/read-all', 'POST');
 
   return (
     <div className="space-y-6">
@@ -56,14 +56,17 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({ refreshTri
           </label>
           <button
             onClick={markAllRead}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#101A38] px-3.5 py-2 text-xs font-medium text-cyan-300 hover:border-cyan-400/50 cursor-pointer"
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#101A38] px-3.5 py-2 text-xs font-medium text-cyan-300 hover:border-cyan-400/50 cursor-pointer disabled:opacity-50"
           >
             <CheckCheck className="h-4 w-4" /> Mark All Read
           </button>
         </div>
       </div>
 
-      {items.length === 0 ? (
+      <ErrorMessage message={error ?? loadError} />
+
+      {!data ? null : items.length === 0 ? (
         <div className="glass-panel rounded-2xl p-12 text-center text-slate-400">
           <Bell className="mx-auto h-8 w-8 text-slate-600 mb-2" />
           No active operational alerts right now.
@@ -108,7 +111,8 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({ refreshTri
               {n.is_read === 0 && (
                 <button
                   onClick={() => markRead(n.id)}
-                  className="rounded-xl border border-slate-700 px-3 py-1.5 text-xs text-cyan-300 hover:bg-slate-800 cursor-pointer"
+                  disabled={saving}
+                  className="rounded-xl border border-slate-700 px-3 py-1.5 text-xs text-cyan-300 hover:bg-slate-800 cursor-pointer disabled:opacity-50"
                 >
                   Mark Read
                 </button>

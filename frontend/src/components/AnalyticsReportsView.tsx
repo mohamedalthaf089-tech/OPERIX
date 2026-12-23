@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Download, FileText, Filter } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -11,12 +11,16 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { apiRequest, downloadCsvReport } from '../api';
+import { downloadCsvReport } from '../api';
 import { useCurrency } from '../currency';
+import { useData } from '../hooks';
 import { AiInsightsView } from './AiInsightsView';
+import { ErrorMessage } from './ErrorMessage';
 
 interface AnalyticsPayload {
   generated_at: string;
+  categories: string[];
+  departments: string[];
   inventory_by_category: Array<{ category: string; sku_count: number; total_units: number; total_value: number }>;
   attendance_by_department: Array<{ department: string; headcount: number; present_records: number; absent_records: number }>;
   crm_pipeline: Array<{ status: string; accounts: number; pipeline_value: number }>;
@@ -30,26 +34,22 @@ interface AnalyticsReportsViewProps {
 
 export const AnalyticsReportsView: React.FC<AnalyticsReportsViewProps> = ({ mode, refreshTrigger }) => {
   const { formatMoney, convertAmount, current } = useCurrency();
-  const [data, setData] = useState<AnalyticsPayload | null>(null);
   const [category, setCategory] = useState('All');
   const [department, setDepartment] = useState('All');
   const [days, setDays] = useState(30);
   const [exporting, setExporting] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
-  const loadAnalytics = async () => {
-    const params = new URLSearchParams({ category, department, days: String(days) });
-    const res = await apiRequest<AnalyticsPayload>(`/api/analytics?${params.toString()}`);
-    setData(res);
-  };
-
-  useEffect(() => {
-    loadAnalytics();
-  }, [category, department, days, refreshTrigger]);
+  const params = new URLSearchParams({ category, department, days: String(days) });
+  const { data, isCurrent, error } = useData<AnalyticsPayload>(`/api/analytics?${params}`, refreshTrigger);
 
   const handleCsvExport = async (reportType: string) => {
     setExporting(reportType);
+    setExportError(null);
     try {
       await downloadCsvReport(reportType);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Failed to export CSV report');
     } finally {
       setExporting(null);
     }
@@ -66,7 +66,8 @@ export const AnalyticsReportsView: React.FC<AnalyticsReportsViewProps> = ({ mode
     autoTable(doc, {
       startY: 32,
       head: [['Inventory Category', 'SKUs', 'Total Units', `Total Value (${current.currency})`]],
-      body: data.inventory_by_category.map((r) => [r.category, r.sku_count, r.total_units, formatMoney(r.total_value, 2)]),
+      // The PDF's built-in font has no rupee or yen sign, so print the currency code instead.
+      body: data.inventory_by_category.map((r) => [r.category, r.sku_count, r.total_units, formatMoney(r.total_value, 2, 'code')]),
     });
 
     const finalY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || 80;
@@ -94,12 +95,15 @@ export const AnalyticsReportsView: React.FC<AnalyticsReportsViewProps> = ({ mode
         <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={handlePdfExport}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+            disabled={!isCurrent}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] px-4 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
           >
             <FileText className="h-4 w-4" /> Export PDF Summary
           </button>
         </div>
       </div>
+
+      <ErrorMessage message={exportError ?? error} />
 
       {/* Filters */}
       <div className="glass-panel rounded-2xl p-4 flex flex-wrap items-center gap-3">
@@ -110,12 +114,9 @@ export const AnalyticsReportsView: React.FC<AnalyticsReportsViewProps> = ({ mode
           className="rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-1.5 text-xs text-slate-200"
         >
           <option value="All">All Inventory Categories</option>
-          <option value="Machining">Machining</option>
-          <option value="Electronics">Electronics</option>
-          <option value="Hydraulics">Hydraulics</option>
-          <option value="Consumables">Consumables</option>
-          <option value="Packaging">Packaging</option>
-          <option value="Robotics">Robotics</option>
+          {data?.categories.map((c) => (
+            <option key={c} value={c}>{c}</option>
+          ))}
         </select>
 
         <select
@@ -124,12 +125,9 @@ export const AnalyticsReportsView: React.FC<AnalyticsReportsViewProps> = ({ mode
           className="rounded-xl bg-[#070B1A] border border-slate-700 px-3 py-1.5 text-xs text-slate-200"
         >
           <option value="All">All Departments</option>
-          <option value="Operations">Operations</option>
-          <option value="Warehouse">Warehouse</option>
-          <option value="Logistics">Logistics</option>
-          <option value="Engineering">Engineering</option>
-          <option value="Quality">Quality</option>
-          <option value="Sales">Sales</option>
+          {data?.departments.map((d) => (
+            <option key={d} value={d}>{d}</option>
+          ))}
         </select>
 
         <select

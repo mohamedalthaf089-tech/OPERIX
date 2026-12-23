@@ -43,8 +43,11 @@ interface CurrencyContextValue {
   countryCode: string;
   current: CountryCurrency;
   setCountryCode: (code: string) => void;
-  formatMoney: (usdAmount: number, decimals?: number) => string;
+  formatMoney: (usdAmount: number, decimals?: number, currencyDisplay?: 'symbol' | 'code') => string;
   convertAmount: (usdAmount: number) => number;
+  toUsd: (amount: number) => number;
+  /** For texts from the backend, which write amounts as $1,234.50. */
+  convertAmountsIn: (text: string) => string;
 }
 
 const CurrencyContext = createContext<CurrencyContextValue | null>(null);
@@ -60,20 +63,27 @@ export const CurrencyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const current = COUNTRY_CURRENCIES.find((c) => c.code === countryCode) || COUNTRY_CURRENCIES[1];
 
   const convertAmount = (usdAmount: number) => usdAmount * current.rateFromUsd;
+  const toUsd = (amount: number) => amount / current.rateFromUsd;
 
-  const formatMoney = (usdAmount: number, decimals = 0) => {
+  const formatMoney = (usdAmount: number, decimals = 0, currencyDisplay: 'symbol' | 'code' = 'symbol') => {
     const converted = convertAmount(usdAmount);
     const maxFrac = current.currency === 'JPY' ? 0 : decimals;
     return new Intl.NumberFormat(current.locale, {
       style: 'currency',
       currency: current.currency,
+      currencyDisplay,
       minimumFractionDigits: maxFrac,
       maximumFractionDigits: maxFrac,
     }).format(converted);
   };
 
+  const convertAmountsIn = (text: string) =>
+    text.replace(/\$([\d,]+\.\d{2})/g, (_, amount: string) => formatMoney(Number(amount.replace(/,/g, '')), 2));
+
   return (
-    <CurrencyContext.Provider value={{ countryCode, current, setCountryCode, formatMoney, convertAmount }}>
+    <CurrencyContext.Provider
+      value={{ countryCode, current, setCountryCode, formatMoney, convertAmount, toUsd, convertAmountsIn }}
+    >
       {children}
     </CurrencyContext.Provider>
   );
