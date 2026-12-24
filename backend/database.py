@@ -5,7 +5,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
-DB_PATH = Path(os.environ.get("OPERIX_DB_PATH", Path(__file__).parent / "operix.db"))
+from hosting import ON_VERCEL
+
+# On Vercel, /tmp is the only folder that can be written to.
+DEFAULT_DB_PATH = Path("/tmp/operix.db") if ON_VERCEL else Path(__file__).parent / "operix.db"
+DB_PATH = Path(os.environ.get("OPERIX_DB_PATH", DEFAULT_DB_PATH))
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 

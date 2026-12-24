@@ -62,6 +62,18 @@ The backend checks this on every request; it doesn't rely on the screens hiding 
 
 Type amounts in the currency chosen at the top of the page. They are stored in US dollars and converted with the fixed rates in `frontend/src/currency.tsx`. CSV files are always in US dollars.
 
+## Demo on Vercel
+
+`vercel.json` makes Vercel build the page from `frontend` and run the backend from `backend`. Import the repository with the top folder as Root Directory. No other settings are needed.
+
+This is a demo, not a place for real data:
+
+- Vercel keeps no files, so OPERIX goes back to the starting data whenever Vercel restarts the backend. Visitors at the same moment may also see different data.
+- Anyone can sign in as administrator with the public passwords and read what others type in, such as sign-ups and contact messages.
+- Times are Indian Standard Time (`backend/hosting.py`).
+
+To keep data, run the backend on a server with a disk that stays, or move the data to an online database.
+
 ## Before Putting OPERIX Online
 
 - Create your own administrator account, then remove access for the three demo accounts in Settings.

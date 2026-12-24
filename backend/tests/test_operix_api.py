@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import os
+import subprocess
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -853,3 +854,33 @@ def test_every_new_alert_is_announced(client, manager, monkeypatch):
         "inventory_updated", "notification_created",
         "customer_updated", "notification_created",
     ]
+
+
+VERCEL_CHECK = """
+import time
+from fastapi.testclient import TestClient
+import database, main, seed
+
+ACCOUNT = {"email": "staff@operix.io", "password": "OperixStaff!2026"}
+VISITOR = {"x-real-ip": "203.0.113.7"}
+
+assert str(database.DEFAULT_DB_PATH) == "/tmp/operix.db"
+assert time.strftime("%z") == "+0530"
+with TestClient(main.app) as client:
+    session = {"Authorization": "Bearer " + client.post("/api/auth/login", json=ACCOUNT).json()["access_token"]}
+    # What a restart on Vercel does: the database is gone and gets made again.
+    database.DB_PATH = database.DB_PATH.with_name("after-restart.db")
+    seed.seed_database()
+    assert client.get("/api/auth/me", headers=session).status_code == 200
+    # One visitor's wrong passwords must not make the others wait.
+    wrong = {**ACCOUNT, "password": "wrong-password"}
+    assert [client.post("/api/auth/login", json=wrong, headers=VISITOR).status_code for _ in range(6)] == [401] * 5 + [429]
+    assert client.post("/api/auth/login", json=ACCOUNT, headers={"x-real-ip": "203.0.113.8"}).status_code == 200
+"""
+
+
+def test_demo_on_vercel(tmp_path):
+    # In a process of its own, because the time zone applies to the whole process.
+    env = {**os.environ, "VERCEL": "1", "OPERIX_DB_PATH": str(tmp_path / "vercel.db"), "PYTHONPATH": str(BACKEND_DIR)}
+    result = subprocess.run([sys.executable, "-c", VERCEL_CHECK], env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr[-2000:]

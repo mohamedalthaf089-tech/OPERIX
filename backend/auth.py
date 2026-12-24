@@ -18,8 +18,8 @@ ACCESS_TOKEN_EXPIRE_HOURS = 24
 security = HTTPBearer(auto_error=False)
 
 
-def hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
+def hash_password(password: str, salt: Optional[str] = None) -> str:
+    salt = salt or secrets.token_hex(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
     return f"{salt}${dk.hex()}"
 

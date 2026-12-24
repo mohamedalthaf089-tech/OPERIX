@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 from auth import hash_password
 from database import db_session, init_db
+from hosting import ON_VERCEL
 
 
 def _iso(dt: datetime) -> str:
@@ -44,10 +45,15 @@ def seed_database(force: bool = False) -> bool:
         business_id = cur.lastrowid
 
         # 2. Users (Administrator, Manager, Staff)
+        def demo_hash(email: str, password: str) -> str:
+            # Sessions depend on the stored password. On Vercel it has to come out the same every time the database
+            # is made again, or everyone would be signed out. These passwords are public, so that gives nothing away.
+            return hash_password(password, salt=email if ON_VERCEL else None)
+
         users_data = [
-            ("admin@operix.io", "Elena Vance", hash_password("OperixAdmin!2026"), "administrator", "Executive Operations"),
-            ("manager@operix.io", "Marcus Chen", hash_password("OperixManager!2026"), "manager", "Supply Chain & Inventory"),
-            ("staff@operix.io", "Priya Nair", hash_password("OperixStaff!2026"), "staff", "Warehouse Floor"),
+            ("admin@operix.io", "Elena Vance", demo_hash("admin@operix.io", "OperixAdmin!2026"), "administrator", "Executive Operations"),
+            ("manager@operix.io", "Marcus Chen", demo_hash("manager@operix.io", "OperixManager!2026"), "manager", "Supply Chain & Inventory"),
+            ("staff@operix.io", "Priya Nair", demo_hash("staff@operix.io", "OperixStaff!2026"), "staff", "Warehouse Floor"),
         ]
         user_ids = {}
         for email, name, pw_hash, role, dept in users_data:

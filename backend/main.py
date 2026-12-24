@@ -3,6 +3,7 @@ import csv
 import io
 import logging
 import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal, Optional
@@ -23,6 +24,7 @@ from auth import (
     verify_password,
 )
 from database import db_session, fold
+from hosting import STREAM_SECONDS
 from limits import AttemptLimiter, visitor_address
 from routes_modules import router as modules_router
 from schemas import (
@@ -380,7 +382,8 @@ async def event_stream(credentials: Optional[HTTPAuthorizationCredentials] = Dep
     async def generator():
         try:
             yield f"data: {{\"type\": \"connected\", \"timestamp\": \"{utc_now_iso()}\"}}\n\n"
-            while True:
+            started = time.monotonic()
+            while STREAM_SECONDS is None or time.monotonic() - started < STREAM_SECONDS:
                 try:
                     msg = await asyncio.wait_for(q.get(), timeout=20.0)
                     if msg is None:

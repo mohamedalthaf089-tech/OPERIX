@@ -6,10 +6,15 @@ from typing import Dict, List
 
 from fastapi import HTTPException, Request, status
 
+from hosting import ON_VERCEL
+
 now = time.monotonic
 
 
 def visitor_address(request: Request) -> str:
+    if ON_VERCEL and "x-real-ip" in request.headers:
+        # Every request comes from Vercel itself. It writes the real address here, and visitors can't change it.
+        return request.headers["x-real-ip"]
     return request.client.host if request.client else "unknown"
 
 
